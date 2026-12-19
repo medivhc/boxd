@@ -47,8 +47,19 @@
   - **RW → RO 真实编译命中**：RW 写入后重启 `sccache`，普通沙箱使用 `SCCACHE_S3_NO_CREDENTIALS=true` + `SCCACHE_S3_RW_MODE=READ_ONLY` → **`Cache hits rate = 100.00%`**，`Cache errors = 0`（连 RO Key 都无需注入 L2 沙箱！）。
 - **待补验项**：`medivhc/nexus-next` 全仓 Rust/NDK 命中率实测。
 
-## 6. 上游依赖与代码状态
+## 6. P0 任务 2：Nested KVM + Firecracker `v1.19.0` 20x 冷启动实测（`Runtime-verified`）
 
-- **Firecracker CI 内核前缀变更**：`v1.19` S3 前缀未命中，最新可用为 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，下载中）；[p0-task2-fc-smoke.sh](../scripts/p0-task2-fc-smoke.sh) 已使用清华源 `busybox-static` 64M 自制 smoke rootfs。
+- 测试条件：`L0`（Ubuntu 20.04.6 / `5.15.0`）→ `L1`（`boxd-l1`，Ubuntu 24.04 / `6.8.0-155`）→ `L2`（Firecracker `v1.19.0` + `vmlinux-6.1.155` + `64M` 只读 `busybox-static` ext4 + `virtio-vsock`）。
+- 严格校验条件：`vsock.sock` 存在 **且** 用户态 `/sbin/init` 输出 `BOXD_SMOKE_INIT_READY`（已修正首轮提前匹配内核横幅的问题），无 `KVM_EXIT_FAIL_ENTRY` 或 panic。
+- **20/20 次全部通过（0 失败）**：
+  - `min = 963 ms`
+  - `p50 = 975 ms`
+  - `p95 = 1029 ms`（验收红线 `< 1500 ms`，**通过**）
+  - `max = 1038 ms`
+  - `avg = 981.4 ms`
+
+## 7. 上游依赖与代码状态
+
+- **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`；smoke rootfs 使用清华源 `busybox-static` 本地制作（64M，`< 2s`）。
 - **`nexus 0.6.11`**：已直连安装至 L1 `/usr/local/bin/nexus`（16 MB），待 join token。
 - **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **9/9 PASSED**。

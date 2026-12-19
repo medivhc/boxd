@@ -30,10 +30,10 @@ if [[ ! -f "$KERNEL" || ! -f "$ROOTFS" ]]; then
     ln -s busybox "$TMP_ROOT/bin/sh"
     cat > "$TMP_ROOT/sbin/init" <<'INIT'
 #!/bin/sh
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-echo "Ubuntu smoke init ready"
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+echo "BOXD_SMOKE_INIT_READY"
 exec /bin/sh
 INIT
     chmod +x "$TMP_ROOT/sbin/init"
@@ -90,7 +90,7 @@ EOF
 
   booted=0
   for _ in $(seq 1 100); do
-    if [[ -S "$VSOCK_UDS" ]] && grep -qE "Ubuntu|login:|Kernel panic|Run /sbin/init" "$VM_DIR/console.log" 2>/dev/null; then
+    if [[ -S "$VSOCK_UDS" ]] && grep -qF "BOXD_SMOKE_INIT_READY" "$VM_DIR/console.log" 2>/dev/null; then
       booted=1
       break
     fi

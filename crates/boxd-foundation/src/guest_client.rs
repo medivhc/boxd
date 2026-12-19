@@ -20,6 +20,12 @@ pub struct GuestExecRequest {
     pub cmd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub detach: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +34,12 @@ pub struct GuestExecResponse {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub exec_id: Option<String>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub detached_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +115,23 @@ impl GuestVsockClient {
             bail!("guest /exec returned HTTP {code}: {body}");
         }
         Ok(serde_json::from_value(body)?)
+    }
+
+    pub async fn cancel_exec(&self, exec_id: &str) -> Result<bool> {
+        let (code, body) = self
+            .request_json(
+                "POST",
+                "/exec/cancel",
+                Some(serde_json::json!({ "exec_id": exec_id })),
+            )
+            .await?;
+        if code == 404 {
+            return Ok(false);
+        }
+        if code >= 400 {
+            bail!("guest /exec/cancel returned HTTP {code}: {body}");
+        }
+        Ok(body.get("cancelled").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
     pub async fn inject_secret(&self, name: &str, value: &str) -> Result<()> {

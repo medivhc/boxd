@@ -141,7 +141,8 @@ export BOXD_API_TOKEN="<由用户提供>"
   - 允许访问 `http://172.16.0.1:7421/forward`（**宿主机凭证代理**，见第 4.6 节）。
   - 允许通过阿里 DNS（`223.5.5.5`/`119.29.29.29`）访问公网国内镜像（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。
   - **禁止**访问 `172.16.0.1:7420`（控制面）、`172.16.0.1:22`（L1 SSH）、其他 L2 VM、私网段与 DoT `853`。
-- **VM 名称唯一性**：`POST /v1/vms` 的 `name` 在 SQLite 中为 `UNIQUE`（删除后仍保留记录），**创建时务必带时间戳或随机后缀**，避免撞名返回 `500`。
+- **可用 MCP 工具（15/15 已接通）**：新增 `sandbox_exec_async`、`sandbox_task_status`、`sandbox_task_cancel`、`sandbox_lease`（完整列表见第 5 节）。
+- **已修复历史痛点（v2 升级）**：`exec` 会自动刷新活跃度并对已 `paused` 的 VM **透明热恢复**；长任务支持 **`async: true`**（持久化 `task_id`）、**`timeout_secs`**（超时杀进程组返回 `504`，零僵尸进程）与 **`detach: true`**；删除后的 VM `name` 自动释放可复用（重复在线名返回 `409`）。
 
 ### 4.2 创建沙箱（REST）
 
@@ -185,20 +186,38 @@ echo "VM_ID=$VM_ID"
      -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz"}'
    ```
 
-### 4.4 执行命令与 Rust 极速编译（`sccache` 只读共享缓存）
+### 4.4 执行命令、异步长任务与 Rust 极速编译（`sccache` 只读共享缓存）
+
+> **长构建（> 300s）必用 `async: true`**（或 MCP `sandbox_exec_async`）：立即返回 `202` + `taskId`，后台脱离 HTTP 生命周期运行并持久化到 SQLite，即使中继断开也不会丢失状态；支持 `POST /v1/tasks/:task_id/cancel` 杀进程组防僵尸进程。
 
 ```bash
-# 编译/测试类命令请务必设 "is_build": true（受 BuildSemaphore=2 并发限流，保护宿主内存）
+# 方式 A：同步短命令（建议带 timeout_secs；超时自动 killpg 并返回 504 + 记录日志）
 curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/exec" \
   -H "Authorization: Bearer $BOXD_API_TOKEN" \
   -H "Content-Type: application/json" \
+  -d '{"cmd": "rustc --version; df -h /data", "timeout_secs": 60}'
+
+# 方式 B：异步长任务（推荐用于 cargo check/build/test）
+TASK_ID=$(curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/exec" \
+  -H "Authorization: Bearer $BOXD_API_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{
+    "async": true,
     "is_build": true,
+    "timeout_secs": 900,
     "cmd": "set -e; export RUSTUP_HOME=/opt/rustup CARGO_HOME=/data/cargo PATH=\"/opt/cargo/bin:$PATH\" RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_BUCKET=boxd-sccache SCCACHE_ENDPOINT=http://172.16.0.1:9000 SCCACHE_REGION=us-east-1 SCCACHE_S3_KEY_PREFIX=medivhc-nexus-next/ SCCACHE_S3_NO_CREDENTIALS=true SCCACHE_S3_READ_ONLY=true SCCACHE_S3_USE_SSL=false; mkdir -p /data/cargo; printf \"[source.crates-io]\nreplace-with = \\\"ustc\\\"\n[source.ustc]\nregistry = \\\"sparse+https://mirrors.ustc.edu.cn/crates.io-index/\\\"\n\" > /data/cargo/config.toml; cd /data/workspace/src && CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/data/workspace/target cargo check -j 2 && sccache --show-stats"
-  }' | python3 -m json.tool
+  }' | python3 -c 'import sys,json; print(json.load(sys.stdin)["taskId"])')
+
+# 轮询任务结果（status: queued | running | succeeded | failed | timed_out | cancelled）
+curl -fsS "$BOXD_API_URL/v1/tasks/$TASK_ID" -H "Authorization: Bearer $BOXD_API_TOKEN"
+
+# 如需取消（会向沙箱内整个进程组发 SIGTERM -> SIGKILL，避免僵尸进程）
+# curl -fsS -X POST "$BOXD_API_URL/v1/tasks/$TASK_ID/cancel" -H "Authorization: Bearer $BOXD_API_TOKEN"
 ```
 
 实测基准（`medivhc/nexus-next` 子 crate）：独立无凭据 RO L2 **`87/87`（`100.00%`）命中**，均值读取 **`0.003s`**，`0` 错误。
+
+> **中继抖动建议**：远端经 Nexus 中继访问时，客户端对幂等 `GET`/`POST (Idempotency-Key)`/MCP 调用建议加 2–3 次指数退避重试（`1s / 2s / 4s`），并优先使用 MCP 通道完成全生命周期操作。
 
 ### 4.5 快照、Fork、回滚、休眠恢复与保活租约
 
@@ -255,18 +274,22 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_exec","arguments":{"vm_id":"'"$VM_ID"'","cmd":"echo MCP_OK","is_build":false}}}'
 ```
 
-可用工具一览（11/11 已接通）：
+可用工具一览（15/15 已接通）：
 
 | 工具名 | 必填参数 | 可选参数 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `sandbox_acquire` | - | `project_id`, `branch`, `name` | 获取沙箱（自动克隆预热快照） |
 | `sandbox_fork` | `vm_id` | `count` | 纯磁盘 CoW 冷启动 Fork |
-| `sandbox_exec` | `vm_id`, `cmd` | `is_build` | 执行命令（`is_build=true` 进编译队列） |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | 执行命令（自动唤醒 `paused` VM；支持异步/超时杀进程组/后台脱离） |
+| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | 立即返回 `taskId`，后台运行长构建/测试 |
+| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、退出码与输出 |
+| `sandbox_task_cancel` | `task_id` | - | 取消异步任务并向进程组发送 `SIGTERM`/`SIGKILL` |
+| `sandbox_lease` | `vm_id` | `task_id`, `ttl_seconds` | 创建/续期保活租约（默认 3600s） |
 | `sandbox_snapshot` | `vm_id` | `name` | 创建命名 CoW 快照 |
 | `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚快照 |
 | `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照） |
 | `sandbox_resume` | `vm_id` | - | 恢复（优先热恢复） |
-| `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁（`confirm` = `vm_id` 或 `name`） |
+| `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁（`confirm` = `vm_id` 或 `name`，并释放名称） |
 | `project_warmup` | `project_id` | - | 触发项目异步依赖预热 |
 | `project_fast_check` | `project_id`, `vm_id` | - | 执行配方 `[verify].lint_cmd` |
 | `project_fast_test` | `project_id`, `vm_id` | - | 执行配方 `[verify].test_cmd` |

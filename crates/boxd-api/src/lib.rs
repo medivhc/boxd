@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response, Sse, sse::Event},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use boxd_domain::{
     project::ProjectSpec,
@@ -17,9 +17,10 @@ use boxd_domain::{
     vm::{VmRecord, VmState},
 };
 use boxd_foundation::cred_proxy::{CredentialProxy, ProxyDecision};
+use boxd_foundation::guest_client::GuestExecRequest;
 use boxd_foundation::runtime::FirecrackerManager;
 use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
-use boxd_store::{BoxdStore, OperationRecord, SnapshotRecord, StoreError};
+use boxd_store::{BoxdStore, ExecTaskRecord, OperationRecord, SnapshotRecord, StoreError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,7 +54,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/suspend", post(suspend_vm))
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
+        .route("/v1/vms/:id/tasks", get(list_vm_tasks))
+        .route("/v1/tasks/:task_id", get(get_task))
+        .route("/v1/tasks/:task_id/cancel", post(cancel_task))
         .route("/v1/vms/:id/ssh", get(get_vm_ssh))
+        .route("/v1/vms/:id/ssh/pin", post(pin_vm_ssh))
+        .route("/v1/ssh/pin", delete(clear_ssh_pin))
         .route("/v1/vms/:id/files", put(put_vm_file))
         .route("/v1/vms/:id/files/chunk", put(put_vm_file_chunk))
         .route("/v1/vms/:id/files/commit", post(commit_vm_file_chunks))
@@ -130,14 +136,15 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
     let running = vms.iter().filter(|v| v.state == VmState::Running).count();
     let paused = vms.iter().filter(|v| v.state == VmState::Paused).count();
     let stopped = vms.iter().filter(|v| v.state == VmState::Stopped).count();
-    let (active_microvms, tap_avail, tap_cap, mem_snap_bytes) = match state.runtime {
+    let (active_microvms, tap_avail, tap_cap, mem_snap_bytes, pinned_ssh_vm) = match state.runtime {
         Some(ref rt) => (
             rt.active_count().await,
             rt.tap_pool_available().await,
             rt.tap_pool_capacity(),
             rt.mem_snapshot_total_bytes().await,
+            rt.pinned_ssh_vm().await,
         ),
-        None => (0, 0, 0, 0),
+        None => (0, 0, 0, 0, None),
     };
     let projects = state.store.list_projects().await.unwrap_or_default().len();
     Json(json!({
@@ -154,6 +161,11 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "max_paused_vms": state.policy.max_paused_vms,
         "min_residency_secs": state.policy.min_residency_secs,
+        "idle_pause_secs": state.policy.idle_pause_secs,
+        "paused_stop_secs": state.policy.paused_stop_secs,
+        "max_concurrent_builds": state.policy.max_concurrent_builds,
+        "auto_resume": true,
+        "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
 
@@ -670,7 +682,11 @@ async fn provision_vm_record(
             rt.stop_vm(&vm_id).await;
         }
         let _ = state.storage.destroy(&vol_handle).await;
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+        let code = match e {
+            StoreError::NameConflict => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return Err((code, json!({ "error": e.to_string() })));
     }
     let op_id = format!("op-{}", Uuid::new_v4().simple());
     let op = OperationRecord {
@@ -1059,7 +1075,7 @@ async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(St
         };
         let _ = state.storage.destroy(&vol).await;
     }
-    let _ = state.store.update_vm_state(&vm.id, VmState::Deleted, false).await;
+    let _ = state.store.soft_delete_vm(&vm.id).await;
     emit_event(state, "vm_deleted", json!({ "vm_id": vm.id }));
     Ok((StatusCode::OK, json!({ "deleted": vm.id })))
 }
@@ -1083,23 +1099,200 @@ struct ExecRequest {
     cmd: String,
     #[serde(default)]
     is_build: bool,
+    #[serde(default, rename = "async")]
+    is_async: bool,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    detach: bool,
+}
+
+async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(), (StatusCode, Value)> {
+    let Some(ref rt) = state.runtime else {
+        return Ok(());
+    };
+    if rt.client_for(&vm.id).await.is_some() {
+        return Ok(());
+    }
+    // Transparent auto-resume for Paused VMs (or any VM with a memory snapshot) — fixes B1!
+    if vm.state == VmState::Paused || rt.mem_snapshot_exists(&vm.id).await {
+        resume_vm_impl(state, &vm.id).await?;
+        emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id }));
+        return Ok(());
+    }
+    Err((
+        StatusCode::CONFLICT,
+        json!({
+            "error": format!("vm {} is {} (not running); call POST /v1/vms/{}/resume first", vm.id, vm.state.as_str(), vm.id),
+            "state": vm.state.as_str(),
+            "vmId": vm.id,
+        }),
+    ))
 }
 
 async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    exec_vm_with_options(state, id, cmd, is_build, false, None, false).await
+}
+
+async fn exec_vm_with_options(
+    state: &AppState,
+    id: &str,
+    cmd: &str,
+    is_build: bool,
+    is_async: bool,
+    timeout_secs: Option<u64>,
+    detach: bool,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
     let vm = match state.store.get_vm(id).await {
         Ok(Some(v)) => v,
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    ensure_vm_running_for_exec(state, &vm).await?;
+    let _ = state.store.touch_vm_active(&vm.id).await;
+
+    let exec_id = format!("ex-{}", &Uuid::new_v4().simple().to_string()[..12]);
+
+    if is_async {
+        let now = Utc::now();
+        let task_id = format!("task-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let task_rec = ExecTaskRecord {
+            id: task_id.clone(),
+            vm_id: vm.id.clone(),
+            exec_id: exec_id.clone(),
+            command: cmd.to_string(),
+            is_build,
+            status: "queued".to_string(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: None,
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .store
+            .insert_exec_task(&task_rec)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+        emit_event(state, "task_queued", json!({ "task_id": task_id, "vm_id": vm.id, "exec_id": exec_id }));
+
+        let bg_state = state.clone();
+        let bg_task_id = task_id.clone();
+        let bg_vm_id = vm.id.clone();
+        let bg_exec_id = exec_id.clone();
+        let bg_cmd = cmd.to_string();
+        tokio::spawn(async move {
+            let _permit = if is_build {
+                Some(bg_state.build_sem.acquire().await)
+            } else {
+                None
+            };
+            // Check if cancelled while waiting in build queue.
+            if let Ok(Some(cur)) = bg_state.store.get_exec_task(&bg_task_id).await {
+                if cur.status == "cancelled" {
+                    return;
+                }
+            }
+            let _ = bg_state.store.update_exec_task(&bg_task_id, "running", None, "", "", None).await;
+            let _ = bg_state.store.touch_vm_active(&bg_vm_id).await;
+            emit_event(&bg_state, "task_running", json!({ "task_id": bg_task_id, "vm_id": bg_vm_id }));
+
+            let (status, exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
+                let req = GuestExecRequest {
+                    cmd: bg_cmd.clone(),
+                    workdir: None,
+                    exec_id: Some(bg_exec_id.clone()),
+                    timeout_secs,
+                    detach,
+                };
+                match rt.exec_with_options(&bg_vm_id, &req).await {
+                    Ok(resp) => {
+                        let st = if resp.timed_out {
+                            "timed_out"
+                        } else if resp.exit_code == 0 {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        };
+                        (st, Some(resp.exit_code), resp.stdout, resp.stderr, Some(resp.duration_ms as i64))
+                    }
+                    Err(e) => ("failed", Some(-1), String::new(), e.to_string(), None),
+                }
+            } else {
+                (
+                    "succeeded",
+                    Some(0),
+                    format!("[queued-mock] guest exec on {bg_vm_id}: {bg_cmd}"),
+                    String::new(),
+                    Some(1),
+                )
+            };
+
+            // Preserve `cancelled` status if user cancelled while executing.
+            let final_status = match bg_state.store.get_exec_task(&bg_task_id).await {
+                Ok(Some(cur)) if cur.status == "cancelled" => "cancelled",
+                _ => status,
+            };
+            let _ = bg_state
+                .store
+                .update_exec_task(&bg_task_id, final_status, exit_code, &stdout, &stderr, duration_ms)
+                .await;
+            let _ = bg_state
+                .store
+                .record_exec_log(
+                    &bg_vm_id,
+                    &bg_cmd,
+                    exit_code.unwrap_or(-1),
+                    &stdout,
+                    &stderr,
+                    duration_ms.unwrap_or(0),
+                )
+                .await;
+            emit_event(
+                &bg_state,
+                "task_completed",
+                json!({ "task_id": bg_task_id, "vm_id": bg_vm_id, "status": final_status, "exit_code": exit_code }),
+            );
+        });
+
+        return Ok((
+            StatusCode::ACCEPTED,
+            json!({
+                "taskId": task_id,
+                "vmId": vm.id,
+                "execId": exec_id,
+                "status": "queued"
+            }),
+        ));
+    }
+
     let _permit = if is_build {
         Some(state.build_sem.acquire().await)
     } else {
         None
     };
-    let (exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = state.runtime {
-        match rt.exec(&vm.id, cmd).await {
-            Ok(resp) => (resp.exit_code, resp.stdout, resp.stderr, resp.duration_ms as i64),
-            Err(e) => return Err((StatusCode::BAD_GATEWAY, json!({ "error": e.to_string() }))),
+    let (exit_code, stdout, stderr, duration_ms, timed_out, detached_pid) = if let Some(ref rt) = state.runtime {
+        let req = GuestExecRequest {
+            cmd: cmd.to_string(),
+            workdir: None,
+            exec_id: Some(exec_id.clone()),
+            timeout_secs,
+            detach,
+        };
+        match rt.exec_with_options(&vm.id, &req).await {
+            Ok(resp) => (
+                resp.exit_code,
+                resp.stdout,
+                resp.stderr,
+                resp.duration_ms as i64,
+                resp.timed_out,
+                resp.detached_pid,
+            ),
+            Err(e) => {
+                let _ = state.store.record_exec_log(&vm.id, cmd, -1, "", &e.to_string(), 0).await;
+                return Err((StatusCode::BAD_GATEWAY, json!({ "error": e.to_string() })));
+            }
         }
     } else {
         (
@@ -1107,6 +1300,8 @@ async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> 
             format!("[queued] guest exec on {} (vol={:?}): {}", vm.id, vm.volume_path, cmd),
             String::new(),
             1,
+            false,
+            if detach { Some(99999) } else { None },
         )
     };
     let log_id = state
@@ -1114,18 +1309,87 @@ async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> 
         .record_exec_log(&vm.id, cmd, exit_code, &stdout, &stderr, duration_ms)
         .await
         .unwrap_or(0);
-    emit_event(state, "vm_exec", json!({ "vm_id": vm.id, "log_id": log_id, "exit_code": exit_code, "cmd": cmd }));
+    emit_event(
+        state,
+        "vm_exec",
+        json!({ "vm_id": vm.id, "log_id": log_id, "exit_code": exit_code, "timed_out": timed_out, "cmd": cmd }),
+    );
+    let http_code = if timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::OK };
     Ok((
-        StatusCode::OK,
+        http_code,
         json!({
             "vmId": vm.id,
+            "execId": exec_id,
             "logId": log_id,
             "exitCode": exit_code,
             "stdout": stdout,
             "stderr": stderr,
-            "durationMs": duration_ms
+            "durationMs": duration_ms,
+            "timedOut": timed_out,
+            "detachedPid": detached_pid
         }),
     ))
+}
+
+async fn list_vm_tasks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    match state.store.list_vm_exec_tasks(&id, q.limit).await {
+        Ok(tasks) => (StatusCode::OK, Json(json!({ "tasks": tasks }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn get_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    match state.store.get_exec_task(task_id).await {
+        Ok(Some(t)) => {
+            let _ = state.store.touch_vm_active(&t.vm_id).await;
+            Ok((StatusCode::OK, json!(t)))
+        }
+        Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "task not found" }))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    match get_task_impl(&state, &task_id).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+async fn cancel_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let task = match state.store.get_exec_task(task_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "task not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    let mut signalled = false;
+    if let Some(ref rt) = state.runtime {
+        signalled = rt.cancel_exec(&task.vm_id, &task.exec_id).await.unwrap_or(false);
+    }
+    let _ = state
+        .store
+        .update_exec_task(&task.id, "cancelled", task.exit_code, &task.stdout, &task.stderr, task.duration_ms)
+        .await;
+    emit_event(state, "task_cancelled", json!({ "task_id": task.id, "vm_id": task.vm_id, "signalled": signalled }));
+    Ok((
+        StatusCode::OK,
+        json!({ "taskId": task.id, "vmId": task.vm_id, "status": "cancelled", "signalled": signalled }),
+    ))
+}
+
+async fn cancel_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    match cancel_task_impl(&state, &task_id).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1200,7 +1464,17 @@ async fn exec_vm(
     Path(id): Path<String>,
     Json(req): Json<ExecRequest>,
 ) -> impl IntoResponse {
-    match exec_vm_impl(&state, &id, &req.cmd, req.is_build).await {
+    match exec_vm_with_options(
+        &state,
+        &id,
+        &req.cmd,
+        req.is_build,
+        req.is_async,
+        req.timeout_secs,
+        req.detach,
+    )
+    .await
+    {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
 }
@@ -1214,9 +1488,12 @@ async fn get_vm_ssh(
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     };
-    let guest_ip = match state.runtime {
-        Some(ref rt) => rt.guest_ip_for(&vm.id).await,
-        None => None,
+    let (guest_ip, pinned) = match state.runtime {
+        Some(ref rt) => (
+            rt.guest_ip_for(&vm.id).await,
+            rt.pinned_ssh_vm().await.as_deref() == Some(vm.id.as_str()),
+        ),
+        None => (None, false),
     };
     (
         StatusCode::OK,
@@ -1226,9 +1503,33 @@ async fn get_vm_ssh(
             "host": "127.0.0.1",
             "port": 2222,
             "guestIp": guest_ip,
+            "pinned": pinned,
             "nexusService": "boxd-l1/boxd-ssh"
         })),
     )
+}
+
+async fn pin_vm_ssh(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    if let Some(ref rt) = state.runtime {
+        rt.pin_ssh_vm(&vm.id).await;
+    }
+    emit_event(&state, "ssh_target_pinned", json!({ "vm_id": vm.id }));
+    (StatusCode::OK, Json(json!({ "pinnedVmId": vm.id, "port": 2222 })))
+}
+
+async fn clear_ssh_pin(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(ref rt) = state.runtime {
+        rt.clear_pinned_ssh_vm().await;
+    }
+    (StatusCode::OK, Json(json!({ "pinnedVmId": Value::Null })))
 }
 
 #[derive(Deserialize)]
@@ -1400,7 +1701,11 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     { "name": "project_warmup", "description": "Trigger incremental project dependency warmup" },
                     { "name": "sandbox_acquire", "description": "Acquire an isolated L2 MicroVM sandbox" },
                     { "name": "sandbox_fork", "description": "Fork 1-5 sandboxes via host CoW cold boot" },
-                    { "name": "sandbox_exec", "description": "Execute a command inside a sandbox" },
+                    { "name": "sandbox_exec", "description": "Execute a command inside a sandbox (auto-resumes paused VM; supports async, timeout_secs, detach)" },
+                    { "name": "sandbox_exec_async", "description": "Start a background command inside a sandbox and return taskId immediately" },
+                    { "name": "sandbox_task_status", "description": "Query status and output of an async sandbox task" },
+                    { "name": "sandbox_task_cancel", "description": "Cancel a running async task and kill its guest process group" },
+                    { "name": "sandbox_lease", "description": "Create or renew an activity keepalive lease for a sandbox" },
                     { "name": "sandbox_snapshot", "description": "Create a named CoW snapshot" },
                     { "name": "sandbox_rollback", "description": "Roll back a sandbox in place" },
                     { "name": "sandbox_suspend", "description": "Suspend a sandbox" },
@@ -1435,7 +1740,37 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
                     let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                     let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
-                    exec_vm_impl(&state, vm_id, cmd, is_build).await
+                    let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                    let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+                    exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                }
+                "sandbox_exec_async" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                    exec_vm_with_options(&state, vm_id, cmd, is_build, true, timeout_secs, false).await
+                }
+                "sandbox_task_status" => {
+                    let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                    get_task_impl(&state, task_id).await
+                }
+                "sandbox_task_cancel" => {
+                    let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                    cancel_task_impl(&state, task_id).await
+                }
+                "sandbox_lease" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("mcp-default");
+                    let ttl_secs = args.get("ttl_seconds").and_then(|v| v.as_i64()).unwrap_or(3600);
+                    match state.store.upsert_activity_lease(vm_id, task_id, ttl_secs).await {
+                        Ok(expires) => {
+                            let _ = state.store.touch_vm_active(vm_id).await;
+                            Ok((StatusCode::OK, json!({ "vmId": vm_id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })))
+                        }
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
                 }
                 "sandbox_snapshot" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");

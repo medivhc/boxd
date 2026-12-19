@@ -12,12 +12,30 @@ const MAX_EXEC_LOGS_PER_VM: i64 = 200;
 pub enum StoreError {
     #[error("idempotency key conflict")]
     IdempotencyConflict,
+    #[error("vm name already exists")]
+    NameConflict,
     #[error("operation conflict on resource")]
     OperationConflict,
     #[error("not found: {0}")]
     NotFound(String),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecTaskRecord {
+    pub id: String,
+    pub vm_id: String,
+    pub exec_id: String,
+    pub command: String,
+    pub is_build: bool,
+    pub status: String, // queued | running | succeeded | failed | timed_out | cancelled
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +148,21 @@ impl BoxdStore {
                 expires_at TEXT NOT NULL,
                 PRIMARY KEY (vm_id, task_id)
             );
+            CREATE TABLE IF NOT EXISTS exec_tasks (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                exec_id TEXT NOT NULL,
+                command TEXT NOT NULL,
+                is_build INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                stdout TEXT NOT NULL DEFAULT '',
+                stderr TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_exec_tasks_vm ON exec_tasks(vm_id, created_at DESC);
             "#,
         )
         .execute(&self.pool)
@@ -176,8 +209,8 @@ impl BoxdStore {
             .collect())
     }
 
-    pub async fn insert_vm(&self, vm: &VmRecord) -> Result<()> {
-        sqlx::query(
+    pub async fn insert_vm(&self, vm: &VmRecord) -> Result<(), StoreError> {
+        let res = sqlx::query(
             r#"
             INSERT INTO vms (
                 id, name, project_id, branch, state, fork_of,
@@ -198,7 +231,41 @@ impl BoxdStore {
         .bind(vm.last_started_at.to_rfc3339())
         .bind(vm.created_at.to_rfc3339())
         .execute(&self.pool)
-        .await?;
+        .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE constraint failed: vms.name") {
+                    Err(StoreError::NameConflict)
+                } else {
+                    Err(StoreError::Other(e.into()))
+                }
+            }
+        }
+    }
+
+    /// Updates `last_active_at` to keep active VMs from being prematurely suspended (B1/B10).
+    pub async fn touch_vm_active(&self, id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE vms SET last_active_at = ?1 WHERE id = ?2")
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Soft-deletes a VM and renames its unique `name` so the original name can be reused (B7).
+    pub async fn soft_delete_vm(&self, id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let archived_suffix = format!("__del_{id}");
+        sqlx::query("UPDATE vms SET state = 'deleted', name = name || ?1, last_active_at = ?2 WHERE id = ?3")
+            .bind(&archived_suffix)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -477,7 +544,83 @@ impl BoxdStore {
         .execute(&self.pool)
         .await?;
 
+        // Keep VM activity timestamp fresh on every recorded exec (fixes B1 premature suspend).
+        let _ = self.touch_vm_active(vm_id).await;
+
         Ok(res.last_insert_rowid())
+    }
+
+    pub async fn insert_exec_task(&self, task: &ExecTaskRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO exec_tasks (
+                id, vm_id, exec_id, command, is_build, status, exit_code, stdout, stderr, duration_ms, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+        )
+        .bind(&task.id)
+        .bind(&task.vm_id)
+        .bind(&task.exec_id)
+        .bind(&task.command)
+        .bind(if task.is_build { 1i64 } else { 0i64 })
+        .bind(&task.status)
+        .bind(task.exit_code.map(i64::from))
+        .bind(truncate_utf8(&task.stdout, MAX_EXEC_LOG_BYTES))
+        .bind(truncate_utf8(&task.stderr, MAX_EXEC_LOG_BYTES))
+        .bind(task.duration_ms)
+        .bind(task.created_at.to_rfc3339())
+        .bind(task.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_exec_task(
+        &self,
+        id: &str,
+        status: &str,
+        exit_code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+        duration_ms: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE exec_tasks
+            SET status = ?1, exit_code = ?2, stdout = ?3, stderr = ?4, duration_ms = ?5, updated_at = ?6
+            WHERE id = ?7
+            "#,
+        )
+        .bind(status)
+        .bind(exit_code.map(i64::from))
+        .bind(truncate_utf8(stdout, MAX_EXEC_LOG_BYTES))
+        .bind(truncate_utf8(stderr, MAX_EXEC_LOG_BYTES))
+        .bind(duration_ms)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_exec_task(&self, id: &str) -> Result<Option<ExecTaskRecord>> {
+        let row = sqlx::query("SELECT * FROM exec_tasks WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(row_to_exec_task))
+    }
+
+    pub async fn list_vm_exec_tasks(&self, vm_id: &str, limit: i64) -> Result<Vec<ExecTaskRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM exec_tasks WHERE vm_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )
+        .bind(vm_id)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_exec_task).collect())
     }
 
     pub async fn list_exec_logs(&self, vm_id: &str, limit: i64) -> Result<Vec<ExecLogRecord>> {
@@ -501,6 +644,25 @@ impl BoxdStore {
                 created_at: parse_ts(r.get("created_at")),
             })
             .collect())
+    }
+}
+
+fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
+    let is_build_i: i64 = r.get("is_build");
+    let exit_i: Option<i64> = r.get("exit_code");
+    ExecTaskRecord {
+        id: r.get("id"),
+        vm_id: r.get("vm_id"),
+        exec_id: r.get("exec_id"),
+        command: r.get("command"),
+        is_build: is_build_i != 0,
+        status: r.get("status"),
+        exit_code: exit_i.map(|v| v as i32),
+        stdout: r.get("stdout"),
+        stderr: r.get("stderr"),
+        duration_ms: r.get("duration_ms"),
+        created_at: parse_ts(r.get("created_at")),
+        updated_at: parse_ts(r.get("updated_at")),
     }
 }
 

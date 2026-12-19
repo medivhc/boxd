@@ -133,6 +133,7 @@ pub struct FirecrackerManager {
     used_slots: Arc<Mutex<HashSet<u8>>>,
     tap_pool: Arc<Mutex<Vec<String>>>,
     next_pool_idx: Arc<Mutex<u32>>,
+    pinned_ssh_vm: Arc<Mutex<Option<String>>>,
 }
 
 impl FirecrackerManager {
@@ -144,6 +145,7 @@ impl FirecrackerManager {
             used_slots: Arc::new(Mutex::new(HashSet::new())),
             tap_pool: Arc::new(Mutex::new(Vec::new())),
             next_pool_idx: Arc::new(Mutex::new(0)),
+            pinned_ssh_vm: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -421,9 +423,28 @@ impl FirecrackerManager {
         guard.get(vm_id).and_then(|v| v.guest_ip.clone())
     }
 
-    /// Returns the guest IP of the most recently active running VM (used by dynamic `boxd-ssh`).
+    /// Pins the dynamic `boxd-ssh` TCP relay to a specific VM id (`B8`).
+    pub async fn pin_ssh_vm(&self, vm_id: &str) {
+        *self.pinned_ssh_vm.lock().await = Some(vm_id.to_string());
+    }
+
+    pub async fn clear_pinned_ssh_vm(&self) {
+        *self.pinned_ssh_vm.lock().await = None;
+    }
+
+    pub async fn pinned_ssh_vm(&self) -> Option<String> {
+        self.pinned_ssh_vm.lock().await.clone()
+    }
+
+    /// Returns the guest IP of the pinned VM (if set and running), otherwise the most recently active running VM.
     pub async fn latest_guest_ip(&self) -> Option<String> {
+        let pinned = self.pinned_ssh_vm.lock().await.clone();
         let guard = self.vms.lock().await;
+        if let Some(ref pid) = pinned {
+            if let Some(ip) = guard.get(pid).and_then(|v| v.guest_ip.clone()) {
+                return Some(ip);
+            }
+        }
         guard
             .values()
             .max_by_key(|v| v.guest_cid)
@@ -431,16 +452,33 @@ impl FirecrackerManager {
     }
 
     pub async fn exec(&self, vm_id: &str, cmd: &str) -> Result<GuestExecResponse> {
+        self.exec_with_options(
+            vm_id,
+            &GuestExecRequest {
+                cmd: cmd.to_string(),
+                workdir: None,
+                exec_id: None,
+                timeout_secs: None,
+                detach: false,
+            },
+        )
+        .await
+    }
+
+    pub async fn exec_with_options(&self, vm_id: &str, req: &GuestExecRequest) -> Result<GuestExecResponse> {
         let client = self
             .client_for(vm_id)
             .await
             .with_context(|| format!("vm {vm_id} is not running in FirecrackerManager"))?;
-        client
-            .exec(&GuestExecRequest {
-                cmd: cmd.to_string(),
-                workdir: None,
-            })
+        client.exec(req).await
+    }
+
+    pub async fn cancel_exec(&self, vm_id: &str, exec_id: &str) -> Result<bool> {
+        let client = self
+            .client_for(vm_id)
             .await
+            .with_context(|| format!("vm {vm_id} is not running in FirecrackerManager"))?;
+        client.cancel_exec(exec_id).await
     }
 
     pub async fn inject_secret(&self, vm_id: &str, name: &str, value: &str) -> Result<()> {
@@ -464,6 +502,10 @@ impl FirecrackerManager {
                 self.release_tap(t).await;
             }
             self.free_slot(slot).await;
+            let mut pin = self.pinned_ssh_vm.lock().await;
+            if pin.as_deref() == Some(vm_id) {
+                *pin = None;
+            }
         }
     }
 

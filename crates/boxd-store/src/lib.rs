@@ -337,6 +337,16 @@ impl BoxdStore {
         Ok(expires)
     }
 
+    pub async fn has_active_lease(&self, vm_id: &str, now: DateTime<Utc>) -> Result<bool> {
+        let rows = sqlx::query("SELECT expires_at FROM activity_leases WHERE vm_id = ?1")
+            .bind(vm_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .any(|r| parse_ts(r.get::<String, _>("expires_at")) > now))
+    }
+
     /// Checks 7-day idempotency key; returns existing operation if matching hash,
     /// or `StoreError::IdempotencyConflict` if the same key is reused with different parameters.
     pub async fn find_idempotent_operation(

@@ -70,6 +70,50 @@ async fn main() -> anyhow::Result<()> {
     let build_sem = BuildSemaphore::new(policy.max_concurrent_builds);
     let (events, _) = broadcast::channel(256);
 
+    let reaper_store = store.clone();
+    let reaper_rt = runtime.clone();
+    let reaper_policy = policy.clone();
+    let reaper_events = events.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let now = chrono::Utc::now();
+            let Ok(vms) = reaper_store.list_vms().await else {
+                continue;
+            };
+            for vm in vms {
+                if vm.state != boxd_domain::vm::VmState::Running {
+                    continue;
+                }
+                // Respect 5-minute LRU minimum residency cooldown (D5).
+                if !reaper_policy.can_evict_lru(vm.last_started_at, now) {
+                    continue;
+                }
+                let idle_secs = now.signed_duration_since(vm.last_active_at).num_seconds();
+                if idle_secs < reaper_policy.idle_pause_secs {
+                    continue;
+                }
+                // Respect active activity leases.
+                if reaper_store.has_active_lease(&vm.id, now).await.unwrap_or(false) {
+                    continue;
+                }
+                if let Some(ref rt) = reaper_rt {
+                    rt.stop_vm(&vm.id).await;
+                }
+                let _ = reaper_store
+                    .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
+                    .await;
+                tracing::info!(vm_id = %vm.id, idle_secs, "idle reaper stopped VM (disk preserved)");
+                let _ = reaper_events.send(serde_json::json!({
+                    "kind": "vm_idle_stopped",
+                    "ts": now.to_rfc3339(),
+                    "data": { "vm_id": vm.id, "idle_secs": idle_secs }
+                }));
+            }
+        }
+    });
+
     let app = build_router(AppState {
         store,
         storage,

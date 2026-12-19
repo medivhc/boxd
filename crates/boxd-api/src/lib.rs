@@ -381,42 +381,51 @@ async fn list_vm_snapshots(
     }
 }
 
-async fn create_vm_snapshot(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<SnapshotRequest>,
-) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
+async fn snapshot_vm_impl(state: &AppState, id: &str, name: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
     let Some(vol_path) = vm.volume_path.clone() else {
-        return (StatusCode::CONFLICT, Json(json!({ "error": "vm has no attached volume" })));
+        return Err((StatusCode::CONFLICT, json!({ "error": "vm has no attached volume" })));
     };
     let vol = VolumeHandle {
         id: vm.id.clone(),
         path: PathBuf::from(vol_path),
         kind: state.storage.kind(),
     };
-    let snap_tag = format!("{}-{}", vm.id, req.name);
-    let snap_handle = match state.storage.snapshot(&vol, &snap_tag).await {
-        Ok(s) => s,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
-    };
+    let snap_tag = format!("{}-{name}", vm.id);
+    let snap_handle = state
+        .storage
+        .snapshot(&vol, &snap_tag)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
     let rec = SnapshotRecord {
         id: format!("snap-{}", &Uuid::new_v4().simple().to_string()[..10]),
         vm_or_project_id: vm.id.clone(),
-        name: req.name.clone(),
+        name: name.to_string(),
         backend: format!("{:?}", state.storage.kind()),
         handle_path: snap_handle.path.to_string_lossy().to_string(),
         created_at: Utc::now(),
     };
-    if let Err(e) = state.store.insert_snapshot(&rec).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    state
+        .store
+        .insert_snapshot(&rec)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    emit_event(state, "vm_snapshot_created", json!({ "vm_id": vm.id, "snapshot": name }));
+    Ok((StatusCode::CREATED, json!(rec)))
+}
+
+async fn create_vm_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SnapshotRequest>,
+) -> impl IntoResponse {
+    match snapshot_vm_impl(&state, &id, &req.name).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
-    emit_event(&state, "vm_snapshot_created", json!({ "vm_id": vm.id, "snapshot": req.name }));
-    (StatusCode::CREATED, Json(json!(rec)))
 }
 
 #[derive(Deserialize)]
@@ -526,19 +535,14 @@ struct RestoreRequest {
     snapshot_name: Option<String>,
 }
 
-async fn restore_vm(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    body: Option<Json<RestoreRequest>>,
-) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
+async fn restore_vm_impl(state: &AppState, id: &str, snapshot_name: Option<&str>) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let snap = match req.snapshot_name {
-        Some(ref name) => state.store.get_snapshot_by_name(&vm.id, name).await,
+    let snap = match snapshot_name {
+        Some(name) => state.store.get_snapshot_by_name(&vm.id, name).await,
         None => state.store.get_latest_snapshot(&vm.id).await,
     };
     if let Some(ref rt) = state.runtime {
@@ -555,78 +559,95 @@ async fn restore_vm(
             path: PathBuf::from(s.handle_path),
             kind: state.storage.kind(),
         };
-        if let Err(e) = state.storage.rollback(&vol, &sh).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
-        }
+        state
+            .storage
+            .rollback(&vol, &sh)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
     }
     if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
-        if let Err(e) = rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
-        }
+        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
-    emit_event(&state, "vm_restored", json!({ "vm_id": vm.id }));
-    (StatusCode::ACCEPTED, Json(json!({ "vmId": vm.id, "status": "restored" })))
+    emit_event(state, "vm_restored", json!({ "vm_id": vm.id }));
+    Ok((StatusCode::ACCEPTED, json!({ "vmId": vm.id, "status": "restored" })))
+}
+
+async fn restore_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RestoreRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match restore_vm_impl(&state, &id, req.snapshot_name.as_deref()).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+async fn suspend_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    if let Some(ref rt) = state.runtime {
+        rt.stop_vm(&vm.id).await;
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Stopped, false).await;
+    emit_event(state, "vm_suspended", json!({ "vm_id": vm.id, "state": "stopped" }));
+    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "stopped" })))
 }
 
 async fn suspend_vm(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
-    };
-    if let Some(ref rt) = state.runtime {
-        rt.stop_vm(&vm.id).await;
+    match suspend_vm_impl(&state, &id).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
-    let _ = state.store.update_vm_state(&vm.id, VmState::Stopped, false).await;
-    emit_event(&state, "vm_suspended", json!({ "vm_id": vm.id, "state": "stopped" }));
-    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "stopped" })))
+}
+
+async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
+        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
+    emit_event(state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running" }));
+    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "running" })))
 }
 
 async fn resume_vm(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
-    };
-    if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
-        if let Err(e) = rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
-        }
+    match resume_vm_impl(&state, &id).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
-    let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
-    emit_event(&state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running" }));
-    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "running" })))
 }
 
-async fn delete_vm(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
+async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
-    let confirm = headers
-        .get("x-confirm-delete")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     if confirm != vm.id && confirm != vm.name {
-        return (
+        return Err((
             StatusCode::CONFLICT,
-            Json(json!({
+            json!({
                 "error": "delete_confirmation_required",
-                "hint": "Set header X-Confirm-Delete to the VM id or name"
-            })),
-        );
+                "hint": "Set header X-Confirm-Delete (or confirm arg) to the VM id or name"
+            }),
+        ));
     }
     if let Some(ref rt) = state.runtime {
         rt.stop_vm(&vm.id).await;
@@ -640,8 +661,22 @@ async fn delete_vm(
         let _ = state.storage.destroy(&vol).await;
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Deleted, false).await;
-    emit_event(&state, "vm_deleted", json!({ "vm_id": vm.id }));
-    (StatusCode::OK, Json(json!({ "deleted": vm.id })))
+    emit_event(state, "vm_deleted", json!({ "vm_id": vm.id }));
+    Ok((StatusCode::OK, json!({ "deleted": vm.id })))
+}
+
+async fn delete_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let confirm = headers
+        .get("x-confirm-delete")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match delete_vm_impl(&state, &id, confirm).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -859,6 +894,29 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                     let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
                     exec_vm_impl(&state, vm_id, cmd, is_build).await
+                }
+                "sandbox_snapshot" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("snap");
+                    snapshot_vm_impl(&state, vm_id, name).await
+                }
+                "sandbox_rollback" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let snap_name = args.get("snapshot_name").and_then(|v| v.as_str());
+                    restore_vm_impl(&state, vm_id, snap_name).await
+                }
+                "sandbox_suspend" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    suspend_vm_impl(&state, vm_id).await
+                }
+                "sandbox_resume" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    resume_vm_impl(&state, vm_id).await
+                }
+                "sandbox_delete" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let confirm = args.get("confirm").and_then(|v| v.as_str()).unwrap_or("");
+                    delete_vm_impl(&state, vm_id, confirm).await
                 }
                 other => {
                     return Json(json!({

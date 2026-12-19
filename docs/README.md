@@ -6,6 +6,7 @@
 
 | 你的目标 | 推荐阅读 |
 | :--- | :--- |
+| **让 AI Agent 仅凭一份文档加入 Nexus 并使用 `boxd` 开发** | **[agent-quickstart.md](./agent-quickstart.md)** |
 | **首次上手使用 `boxd`（创建/SSH/预热/MCP）** | [user-manual.md](./user-manual.md) |
 | **理解系统架构、分层 Crate、隔离模型与设计决策** | [architecture.md](./architecture.md) |
 | **对接 REST API、`cred-proxy`、SSE 或 11 个 MCP 工具** | [api-and-mcp-reference.md](./api-and-mcp-reference.md) |
@@ -20,6 +21,7 @@
 | 文件 | 定位 | 内容摘要 |
 | :--- | :--- | :--- |
 | [README.md](./README.md) | 索引 | 本文件，文档中心入口与阅读路径 |
+| [agent-quickstart.md](./agent-quickstart.md) | **Agent 单文档指南** | 自包含手册：安装 `nexus 0.6.11` → 长码入网 → 映射 `boxd-api`/`boxd-ssh` → 创建/上传/热编译/`cred-proxy`/MCP/排障 |
 | [user-manual.md](./user-manual.md) | **用户手册** | 连接方式（Nexus / `/ui` / SSH / REST / MCP）、沙箱生命周期、项目配方与预热、分片上传、`sccache` 共享缓存、零泄露凭证注入、Agent 接入与 FAQ |
 | [architecture.md](./architecture.md) | **项目架构文档** | L0 → L1 → L2 三层硬件隔离拓扑、6-Crate 分层职责、VM 状态机与 `Paused` 内存快照（ADR-003）、`btrfs reflink` CoW 存储、双层防火墙与 `cred-proxy` 模型、相对 v1.2 的实测演进 |
 | [api-and-mcp-reference.md](./api-and-mcp-reference.md) | **接口与配置参考** | 全部 REST 端点、`boxd-cred-proxy` `/forward`、SSE 事件类型、11 个 MCP JSON-RPC 工具、`.boxd/*.toml` 项目配方规范、`boxd-server` 环境变量表 |

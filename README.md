@@ -16,6 +16,7 @@
 ## 文档中心（从这里开始）
 
 - **[文档导航中心 (`docs/README.md`)](./docs/README.md)**
+- **[Agent 单文档接入指南 (`docs/agent-quickstart.md`)](./docs/agent-quickstart.md)** — 仅凭一份文档加入 Nexus 并使用 `boxd` 开发
 - **[用户手册 (`docs/user-manual.md`)](./docs/user-manual.md)** — 连接、`/ui` 控制台、生命周期、SSH/SCP、文件上传、热编译、凭证代理与 MCP 上手
 - **[项目架构文档 (`docs/architecture.md`)](./docs/architecture.md)** — L0/L1/L2 拓扑图、6-Crate 分层、状态机、`btrfs` 与安全模型
 - **[REST API / `cred-proxy` / MCP 参考 (`docs/api-and-mcp-reference.md`)](./docs/api-and-mcp-reference.md)** — 全量接口、11 个 MCP 工具与环境变量表

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use boxd_api::{AppState, build_router};
 use boxd_domain::scheduler::{BuildSemaphore, SchedulerPolicy};
+use boxd_foundation::cred_proxy::CredentialProxy;
 use boxd_foundation::runtime::{FirecrackerManager, FirecrackerPaths};
 use boxd_foundation::storage::{BtrfsReflinkBackend, CoWBackend, LocalCopyMockBackend, ZfsZvolBackend};
 use boxd_store::BoxdStore;
@@ -114,10 +115,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let cred_proxy = CredentialProxy::new();
     let app = build_router(AppState {
         store,
         storage,
         runtime,
+        cred_proxy,
         policy,
         build_sem,
         auth_token,

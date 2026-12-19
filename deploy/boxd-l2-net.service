@@ -1,0 +1,13 @@
+[Unit]
+Description=Configure boxd L2 isolated bridge (br-boxd-l2) and nftables guard
+After=network-pre.target
+Before=rustfs.service boxd-server.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/l1-setup-l2-net.sh
+
+[Install]
+WantedBy=multi-user.target

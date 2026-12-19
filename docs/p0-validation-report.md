@@ -101,8 +101,20 @@
   - `boxd-server.service`：`active` / `enabled`，仅绑 `127.0.0.1:7420`（`BOXD_RUNTIME_MODE=firecracker`、`BOXD_STORAGE_BACKEND=btrfs`、`BOXD_ROOTFS_PATH=/var/lib/boxd/images/dev-full-v1.ext4`）。
   - `BOXD_API_TOKEN` 与 `RUSTFS_SECRET_KEY` 均在 L1 `/etc/boxd/*.env`（`0600`）本地随机生成，未打印或入库。
 
-## 11. 当前组件与代码状态
+## 11. 常驻 `boxd-server.service` 内真实 Rust 编译与 `cred_proxy` 实测（`Runtime-verified`）
 
-- **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`。
-- **L1 `br-boxd-l2` 网桥隔离**：已配置 `172.16.0.1/24` + `boxd_l1_l2_guard`（阻断 L2↔L2 与 L2→L1 控制面，仅放行 `172.16.0.1:9000` 与 DNS/DHCP）。
+- **`rsproxy.cn` 工具链注入**：[l1-install-rust-in-devfull.sh](../scripts/l1-install-rust-in-devfull.sh) 在 **16s** 内将 `rustc 1.100.1` + `cargo 1.100.1` + `clippy` + `rustfmt` 装入 `dev-full-v1.ext4`（`/opt/rustup` + `/opt/cargo`），总实占 **`1.6 GiB`**。
+- **实测捕获并修复只读 rootfs 挂载点缺陷**：`debootstrap` 未预建 `/data` 与 `/run/secrets`，导致只读 `/dev/vda` 下 `mkdir` 报错；已预建目录并将 `/tmp` 挂载为 `512M tmpfs`（`mode=1777`），同步更新 [l1-build-dev-full.sh](../scripts/l1-build-dev-full.sh)。
+- **线上 `boxd-server.service` 全链路实测**：
+  - `GET /ui`：HTTP **200**。
+  - `POST /v1/vms`（`dev-full-v1.ext4` 冷启动 + `vsock /health`）：**`1088 ms`**。
+  - **L2 内真实 Rust 编译运行**（`cargo run --offline`，`clang` + `mold 2.30.0`）：`exitCode=0`，**`521 ms`**，输出 `BOXD_RUST_IN_L2_OK`。
+  - **宿主机凭证代理 API**：`POST /v1/vms/:id/capabilities` 返回 `201`（不回显真实 PAT）；`api.github.com:443` → **`200`**，`evil.example.com` → **`403`**，删 VM 后 → **`401`**。
+  - **离线日志留存**：VM 删除后 `GET /v1/vms/:id/logs` 仍可读取完整历史（`1` 条）。
+- **`boxd-l2-net.service`**：已安装启用，`br-boxd-l2` + `boxd_l1_l2_guard` 开机自启。
+
+## 12. 当前组件与代码状态
+
+- **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）。
+- **L1 `br-boxd-l2` 网桥隔离**：`boxd-l2-net.service` `active`/`enabled`。
 - **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。

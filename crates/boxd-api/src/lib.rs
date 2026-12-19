@@ -16,6 +16,7 @@ use boxd_domain::{
     scheduler::{BuildSemaphore, SchedulerPolicy},
     vm::{VmRecord, VmState},
 };
+use boxd_foundation::cred_proxy::{CredentialProxy, ProxyDecision};
 use boxd_foundation::runtime::FirecrackerManager;
 use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
 use boxd_store::{BoxdStore, OperationRecord, SnapshotRecord, StoreError};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub store: BoxdStore,
     pub storage: Arc<dyn CoWBackend>,
     pub runtime: Option<FirecrackerManager>,
+    pub cred_proxy: CredentialProxy,
     pub policy: SchedulerPolicy,
     pub build_sem: BuildSemaphore,
     pub auth_token: String,
@@ -51,6 +53,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
         .route("/v1/vms/:id/secrets", post(inject_vm_secret))
+        .route("/v1/vms/:id/capabilities", post(register_vm_capability))
+        .route("/v1/cred-proxy/authorize", post(authorize_capability))
         .route("/v1/vms/:id/logs", get(list_vm_logs))
         .route("/v1/vms/:id/activity-leases/:task_id", put(upsert_lease))
         .route("/v1/events/stream", get(events_stream))
@@ -652,6 +656,7 @@ async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(St
     if let Some(ref rt) = state.runtime {
         rt.stop_vm(&vm.id).await;
     }
+    state.cred_proxy.revoke_for_vm(&vm.id).await;
     if let Some(ref vp) = vm.volume_path {
         let vol = VolumeHandle {
             id: vm.id.clone(),
@@ -769,6 +774,76 @@ async fn exec_vm(
 ) -> impl IntoResponse {
     match exec_vm_impl(&state, &id, &req.cmd, req.is_build).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+#[derive(Deserialize)]
+struct RegisterCapabilityRequest {
+    secret_name: String,
+    real_token: String,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+}
+
+async fn register_vm_capability(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RegisterCapabilityRequest>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let cap_token = format!("cap_{}_{}", &vm.id, &Uuid::new_v4().simple().to_string()[..12]);
+    let hosts = if req.allowed_hosts.is_empty() {
+        CredentialProxy::default_github_hosts()
+    } else {
+        req.allowed_hosts.into_iter().collect()
+    };
+    state
+        .cred_proxy
+        .register(&cap_token, &vm.id, &req.secret_name, &req.real_token, hosts)
+        .await;
+    // Real token stays strictly in L1 memory; response returns only the ephemeral capability token.
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "vmId": vm.id,
+            "secretName": req.secret_name,
+            "capabilityToken": cap_token,
+            "mode": "host_proxy"
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct AuthorizeCapabilityRequest {
+    capability_token: String,
+    target_host: String,
+}
+
+async fn authorize_capability(
+    State(state): State<AppState>,
+    Json(req): Json<AuthorizeCapabilityRequest>,
+) -> impl IntoResponse {
+    match state
+        .cred_proxy
+        .authorize(&req.capability_token, &req.target_host)
+        .await
+    {
+        ProxyDecision::Allow { .. } => (
+            StatusCode::OK,
+            Json(json!({ "allowed": true, "targetHost": req.target_host })),
+        ),
+        ProxyDecision::ForbiddenHost(host) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "allowed": false, "error": format!("host not allow-listed: {host}") })),
+        ),
+        ProxyDecision::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "allowed": false, "error": "invalid or revoked capability token" })),
+        ),
     }
 }
 
@@ -1010,6 +1085,7 @@ mod tests {
             store,
             storage,
             runtime: None,
+            cred_proxy: CredentialProxy::new(),
             policy,
             build_sem,
             auth_token: "test-secret".into(),
@@ -1098,6 +1174,57 @@ mod tests {
         let (code, mcp_out) = raw_http(&base, "POST", "/mcp", &auth, mcp_body).await;
         assert_eq!(code, 200);
         assert!(mcp_out.contains("vmId"));
+
+        // 6. Phase 2 host credential proxy capability registration + allowlist + revocation on delete
+        let mcp_val: Value = serde_json::from_str(&mcp_out).unwrap();
+        let inner: Value = serde_json::from_str(mcp_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let vm2_id = inner["vmId"].as_str().unwrap();
+
+        let (code, cap_out) = raw_http(
+            &base,
+            "POST",
+            &format!("/v1/vms/{vm2_id}/capabilities"),
+            &auth,
+            r#"{"secret_name":"github_pat","real_token":"ghp_never_exposed"}"#,
+        ).await;
+        assert_eq!(code, 201);
+        assert!(!cap_out.contains("ghp_never_exposed"));
+        let cap_v: Value = serde_json::from_str(&cap_out).unwrap();
+        let cap_tok = cap_v["capabilityToken"].as_str().unwrap();
+
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/cred-proxy/authorize",
+            &auth,
+            &format!(r#"{{"capability_token":"{cap_tok}","target_host":"api.github.com:443"}}"#),
+        ).await;
+        assert_eq!(code, 200);
+
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/cred-proxy/authorize",
+            &auth,
+            &format!(r#"{{"capability_token":"{cap_tok}","target_host":"evil.example.com"}}"#),
+        ).await;
+        assert_eq!(code, 403);
+
+        let confirm_vm2 = [
+            ("Authorization", "Bearer test-secret"),
+            ("X-Confirm-Delete", vm2_id),
+        ];
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/vms/{vm2_id}"), &confirm_vm2, "").await;
+        assert_eq!(code, 200);
+
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/cred-proxy/authorize",
+            &auth,
+            &format!(r#"{{"capability_token":"{cap_tok}","target_host":"api.github.com"}}"#),
+        ).await;
+        assert_eq!(code, 401);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

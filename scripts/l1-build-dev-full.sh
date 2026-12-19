@@ -40,6 +40,9 @@ sudo debootstrap --variant=minbase noble "$MNT" "$MIRROR"
 echo "=== 2. Copy boxd-guest, sccache, and configure APT/sccache/cargo ==="
 sudo install -m 0755 "$GUEST_BIN" "$MNT/usr/local/bin/boxd-guest"
 sudo install -m 0755 "$SCCACHE_BIN" "$MNT/usr/local/bin/sccache"
+# Pre-create mountpoints because rootfs is mounted strictly read-only (`root=/dev/vda ro`).
+sudo mkdir -p "$MNT/data" "$MNT/run/secrets" "$MNT/tmp"
+sudo chmod 1777 "$MNT/tmp"
 
 sudo tee "$MNT/etc/profile.d/boxd-sccache.sh" >/dev/null <<'EOF'
 export RUSTC_WRAPPER=/usr/local/bin/sccache
@@ -85,12 +88,13 @@ sudo tee "$MNT/sbin/boxd-init" >/dev/null <<'INIT'
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /data /run/secrets /tmp
+mount -t tmpfs -o size=512M,mode=1777 tmpfs /tmp
 mount -t tmpfs -o size=4M,mode=0700 tmpfs /run/secrets
 if [ -b /dev/vdb ]; then
   mount -t ext4 -o noatime,commit=60 /dev/vdb /data || echo "WARN: failed to mount /dev/vdb"
 fi
 [ -f /etc/profile.d/boxd-sccache.sh ] && . /etc/profile.d/boxd-sccache.sh
+[ -f /etc/profile.d/boxd-rust.sh ] && . /etc/profile.d/boxd-rust.sh
 export BOXD_GUEST_LISTEN=vsock:5000
 export RUST_LOG=info
 exec /usr/local/bin/boxd-guest

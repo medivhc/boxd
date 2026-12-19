@@ -10,7 +10,7 @@
 | **Ubuntu APT 源（L1）** | `https://mirrors.tuna.tsinghua.edu.cn/ubuntu/`（需直连，加入 `NO_PROXY`） | **HTTP 200（0.11s–0.20s）** | cloud-init `apt.primary` / `apt.security` |
 | **Crates.io Sparse Index（中科大）** | `https://mirrors.ustc.edu.cn/crates.io-index/` | **HTTP 200（0.06s）** | 推荐写入 `~/.cargo/config.toml` |
 | **Crates.io Sparse Index（清华）** | `https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/` | **HTTP 200（0.11s）** | 备选 |
-| **Rustup / Crates.io（字节 RsProxy）** | `https://rsproxy.cn/` | **HTTP 302（0.15s）** | 备选（支持 `RUSTUP_DIST_SERVER`） |
+| **Rustup / Crates.io（字节 RsProxy）** | `https://rsproxy.cn/` | **HTTP 302（0.15s），16s 装完 `rustc 1.100.1` + `cargo` + `clippy` + `rustfmt`** | [l1-install-rust-in-devfull.sh](../scripts/l1-install-rust-in-devfull.sh) |
 | **npm / pnpm** | `https://registry.npmmirror.com/` | **HTTP 200（0.04s）** | 烘焙 `dev-full.ext4` 时启用 |
 | **Docker Hub 镜像（DaoCloud）** | `https://docker.m.daocloud.io/` | HTTP 401/v2 握手正常（0.04s），但对 `minio/minio` / `minio/mc` 返回 `denied` | 适合常规公开镜像 |
 | **S3 服务（`rustfs 1.1.0` 替代 MinIO）** | `docker.1ms.run/rustfs/rustfs:latest` | **810 MB 仅 50s 拉完（~10–15 MB/s）** | 提取 `/usr/bin/rustfs`（静态 musl 二进制）部署至 L1 `/usr/local/bin/rustfs` |

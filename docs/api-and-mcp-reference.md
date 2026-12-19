@@ -1,0 +1,149 @@
+# `boxd` REST API、`cred-proxy`、SSE 与 MCP 参考手册
+
+> 默认控制面地址：`http://127.0.0.1:7420`（L1 回环；Nexus 服务 `boxd-l1/boxd-api`）。  
+> 鉴权头：`Authorization: Bearer <BOXD_API_TOKEN>` 或 `X-API-Key: <BOXD_API_TOKEN>`（常量时间比对）。
+
+## 1. 公开端点（无需鉴权）
+
+| 方法 | 路径 | 说明 | 关键返回字段 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs` |
+| `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
+
+## 2. 受保护 REST 端点（需要 `BOXD_API_TOKEN`）
+
+### 2.1 项目配方与异步预热
+
+| 方法 | 路径 | 请求体 | 成功状态 | 返回说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| `GET` | `/v1/projects` | - | `200` | `{ "projects": [{ "id", "repo_url", "last_fingerprint" }] }` |
+| `POST` | `/v1/projects` | `{ "spec_toml": "..." }` | `200` | 校验并写入 SQLite（要求 `workdir == "/data/workspace"`） |
+| `POST` | `/v1/projects/:id/warmup` | `{}` | `202` | 返回 `{ "operationId", "projectId", "status": "accepted" }`；后台拉起 Warmup L2（自动 `unset SCCACHE_S3_NO_CREDENTIALS`），执行 `warmup.steps` → `sync` + `fsfreeze` → `btrfs` 快照 |
+| `GET` | `/v1/operations/:id` | - | `200` | 返回 `OperationRecord`（`status`: `accepted` / `running` / `succeeded` / `failed`, `result_json`） |
+
+### 2.2 沙箱生命周期
+
+| 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| `GET` | `/v1/vms` | - | `200` | `{ "vms": [{ "vm": VmRecord, "remaining_cooldown_secs" }] }` |
+| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?" }`（默认 `branch="main"`, `vcpus=4`, `mem_mib=2048`） | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（默认 `4`）稀疏卷；幂等冲突返回 `409` |
+| `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
+| `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
+| `GET` | `/v1/vms/:id/snapshots` | - | `200` | `{ "snapshots": [SnapshotRecord] }` |
+| `POST` | `/v1/vms/:id/snapshots` | `{ "name": "snap-a" }` | `201` | 创建命名 CoW 磁盘快照 |
+| `POST` | `/v1/vms/:id/fork` | `{ "count": 1 }` | `202` | 执行 `sync` + `fsfreeze` 后通过 CoW 磁盘冷启 Fork 出 `count` 台独立沙箱（不复制内存或 `/run/secrets`） |
+| `POST` | `/v1/vms/:id/restore` | 可选 `{ "snapshot_name": "..." }` | `202` | 停机并原地回滚磁盘至指定/最新快照后重启 |
+| `POST` | `/v1/vms/:id/suspend` | - | `200` | 未达上限（`max_paused_vms=4`, `15 GiB`）时拍同 VM `zstd` 内存快照进入 `paused`，否则停机保留盘进入 `stopped`；返回 `{ "vmId", "state", "mode", "snapshotBytes" }` |
+| `POST` | `/v1/vms/:id/resume` | - | `200` | 若存在 `mem.bin.zst` 走热恢复（`mode="memory_snapshot_restore"`），否则磁盘冷启（`mode="cold_boot"`） |
+| `POST` | `/v1/vms/:id/pause` | - | `200` | 直接经 Firecracker `api.sock` 执行 `PATCH /vm { "state": "Paused" }` |
+| `POST` | `/v1/vms/:id/unpause` | - | `200` | 直接经 Firecracker `api.sock` 执行 `PATCH /vm { "state": "Resumed" }` |
+
+### 2.3 执行、SSH、文件、日志与租约
+
+| 方法 | 路径 | 请求体 / 查询参数 | 成功状态 | 说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| `POST` | `/v1/vms/:id/exec` | `{ "cmd": "...", "is_build": false }` | `200` | `is_build=true` 占用 `BuildSemaphore` 槽位；返回 `{ "vmId", "logId", "exitCode", "stdout", "stderr", "durationMs" }` |
+| `GET` | `/v1/vms/:id/ssh` | - | `200` | `{ "vmId", "user": "root", "host": "127.0.0.1", "port": 2222, "guestIp", "nexusService": "boxd-l1/boxd-ssh" }` |
+| `PUT` | `/v1/vms/:id/files` | `{ "path": "/data/workspace/...", "content": "..." }` | `200` | 严格限制 `/data/workspace/` 且禁止 `..`，违规返回 `400` |
+| `PUT` | `/v1/vms/:id/files/chunk` | 查询参数 `upload_id`, `index`；请求体为原始二进制字节 | `200` | 校验 VM 存在与路径段安全，写入 `/var/lib/boxd/uploads/<id>/<upload_id>/<index:06>.part` |
+| `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name" }` | `200` | 流式按序拼接至 `/var/lib/boxd/uploads/<id>/<dest_name>`，计算返回 `bytes`、`sha256`、`stagedPath` 并删除分片目录 |
+| `GET` | `/v1/vms/:id/logs` | 查询参数 `limit`（默认 `50`） | `200` | `{ "logs": [ExecLogRecord] }`（每 VM SQLite 最多保留 200 条） |
+| `PUT` | `/v1/vms/:id/activity-leases/:task_id` | `{ "ttl_seconds": 3600 }` | `200` | 写入/续期保活租约，防止空闲回收器驱逐 |
+
+### 2.4 秘钥与能力令牌（控制面）
+
+| 方法 | 路径 | 请求体 | 成功状态 | 说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| `POST` | `/v1/vms/:id/secrets` | `{ "name", "value" }` | `200` | 经 `AF_VSOCK` 直写 Guest `tmpfs /run/secrets/<name>`（`0600`），不落盘不打日志 |
+| `POST` | `/v1/vms/:id/capabilities` | `{ "secret_name", "real_token", "allowed_hosts": [], "allowed_path_prefixes": [] }` | `201` | 将 `real_token` 仅存 L1 内存，返回临时 `capabilityToken`；`allowed_hosts` 默认 GitHub 常用域名 |
+| `POST` | `/v1/cred-proxy/authorize` | `{ "capability_token", "target_host" }` | `200` / `401` / `403` | 供内部/调试校验能力令牌与目标域名 |
+
+## 3. `boxd-cred-proxy` 数据面接口（`172.16.0.1:7421`，L2 可达）
+
+| 方法 | 路径 | 请求头 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | - | 返回 `{ "status": "ok", "service": "boxd-cred-proxy" }` |
+| `POST` | `/forward` | `X-Boxd-Capability`（必填）、`X-Boxd-Target-Url`（必填，必须 `https://`）、`X-Boxd-Method`（默认 `GET`） | 校验证书级令牌 + 域名白名单 + 路径前缀白名单（防 `..` 穿越）后，经 `curl --config -` stdin 注入 `Authorization: Bearer` 转发并返回上游状态码与响应体 |
+
+状态码：`400` 非 `https://` 或非法 host；`401` 无效或已吊销令牌；`403` 域名或路径不在白名单；`502` 上游 curl 失败。
+
+## 4. MCP JSON-RPC 工具参考（11 个）
+
+端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`、`tools/call`。
+
+| 工具名 | 必填参数 | 可选参数 | 行为 |
+| :--- | :--- | :--- | :--- |
+| `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线（同 `POST /v1/projects/:id/warmup`） |
+| `sandbox_acquire` | - | `project_id`（默认 `"default"`）, `branch`（默认 `"main"`）, `name` | 创建或克隆预热快照获得隔离 L2 |
+| `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`（默认 `false`） | 在沙箱内执行命令并记录日志 |
+| `sandbox_snapshot` | `vm_id` | `name`（默认 `"snap"`） | 创建命名 CoW 磁盘快照 |
+| `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚至指定或最新快照 |
+| `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照进入 `paused`） |
+| `sandbox_resume` | `vm_id` | - | 恢复（优先内存热恢复，否则磁盘冷启） |
+| `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁沙箱（`confirm` 必须等于 `vm_id` 或 `name`） |
+| `project_fast_check` | `project_id`, `vm_id` | - | 执行配方 `[verify].lint_cmd`（自动占用 `BuildSemaphore`） |
+| `project_fast_test` | `project_id`, `vm_id` | - | 执行配方 `[verify].test_cmd`（自动占用 `BuildSemaphore`） |
+
+## 5. SSE 实时事件流
+
+`GET /v1/events/stream`（需鉴权，每 15s 发送 `ping` 心跳）。每条 `data:` 为 JSON：`{ "kind", "ts", "data" }`。
+
+主要 `kind`：`project_updated`、`warmup_accepted`、`warmup_started`、`warmup_step`、`warmup_completed`、`warmup_failed`、`vm_created`（若实现）、`vm_snapshot_created`、`vm_forked`、`vm_restored`、`vm_suspended`、`vm_resumed`、`vm_paused`、`vm_unpaused`、`vm_deleted`、`vm_exec`、`file_upload_committed`、`vm_idle_paused`、`vm_idle_stopped`、`vm_paused_downgraded`。
+
+## 6. `.boxd/*.toml` 项目配方规范
+
+完整示例见 [../.boxd/nexus-next.toml](../.boxd/nexus-next.toml)：
+
+```toml
+[project]
+id = "my-repo"
+repo_url = "https://github.com/org/my-repo"
+default_branch = "main"
+workdir = "/data/workspace"        # 强制固定为 /data/workspace
+
+[runtime]
+default_vcpus = 4
+default_mem_mib = 2048
+isolated_network_namespace = true
+
+[fingerprint]
+lockfiles = ["Cargo.lock"]
+
+[cache]
+sccache_namespace = "my-repo"
+shared_artifact_paths = []
+
+[[warmup.steps]]
+name = "check"
+cmd = "CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo check -j 2"
+
+[verify]
+lint_cmd = "cargo clippy --all-targets -- -D warnings"
+test_cmd = "cargo test"
+```
+
+## 7. `boxd-server` 环境变量表
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `BOXD_API_TOKEN` | **必填** | 单一静态 Bearer / X-API-Key 鉴权令牌 |
+| `BOXD_BIND_ADDR` | `127.0.0.1:7420` | 控制面监听地址（默认仅回环） |
+| `BOXD_DATABASE_URL` | `sqlite:///var/lib/boxd/boxd.db?mode=rwc` | SQLite 数据库 URL |
+| `BOXD_DATA_ROOT` | `/var/lib/boxd/storage` | CoW 存储根目录 |
+| `BOXD_STORAGE_BACKEND` | `btrfs` | `btrfs` / `zfs` / `mock` |
+| `BOXD_ZFS_POOL` | `boxdpool` | 仅 `zfs` 后端使用 |
+| `BOXD_RUNTIME_MODE` | `mock` | `firecracker` 或 `mock` |
+| `BOXD_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker 可执行文件路径 |
+| `BOXD_KERNEL_PATH` | `/var/lib/boxd/kernels/vmlinux-fc-x86_64` | L2 内核镜像路径 |
+| `BOXD_ROOTFS_PATH` | `/var/lib/boxd/images/boxd-guest-rootfs.ext4` | L2 只读根镜像（L1 生产用 `dev-full-v1.ext4`） |
+| `BOXD_RUNTIME_DIR` | `/run/boxd/vms` | 每 VM 运行时 `api.sock`/`vsock.sock`/`console.log` 目录 |
+| `BOXD_L2_BRIDGE` | 无 | 设置为 `br-boxd-l2` 开启 per-VM TAP 与 L2 网络隔离 |
+| `BOXD_L2_GW_IP` | `172.16.0.1` | L2 网桥网关 IP |
+| `BOXD_TAP_POOL_SIZE` | `4` | 启动预创建的空闲 `bxpool*` TAP 数量 |
+| `BOXD_MEM_SNAP_DIR` | `/var/lib/boxd/storage/mem-snapshots` | 同 VM `zstd` 内存快照存储目录（`0700`） |
+| `BOXD_VOLUME_SIZE_GIB` | `4` | 新建稀疏 `/data` ext4 卷大小（1–64 GiB） |
+| `BOXD_CRED_PROXY_BIND` | 无 | 设置如 `172.16.0.1:7421` 启动宿主机凭证转发代理 |
+| `BOXD_SSH_BIND_ADDR` | 无 | 设置如 `127.0.0.1:2222` 启动动态 SSH TCP 中继 |
+| `BOXD_SSH_TARGET` | 无 | 可选固定回退目标（如 `172.16.0.2:22`） |

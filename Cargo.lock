@@ -213,6 +213,8 @@ dependencies = [
  "boxd-domain",
  "boxd-foundation",
  "boxd-store",
+ "chrono",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

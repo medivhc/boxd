@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response, Sse, sse::Event},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 use boxd_domain::{
     project::ProjectSpec,
@@ -54,12 +54,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/suspend", post(suspend_vm))
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
-        .route("/v1/vms/:id/tasks", get(list_vm_tasks))
+        .route("/v1/vms/:id/tasks", get(list_vm_tasks).delete(purge_vm_tasks))
+        .route("/v1/tasks", get(list_all_tasks).delete(purge_all_tasks))
         .route("/v1/tasks/:task_id", get(get_task))
         .route("/v1/tasks/:task_id/cancel", post(cancel_task))
         .route("/v1/vms/:id/ssh", get(get_vm_ssh))
         .route("/v1/vms/:id/ssh/pin", post(pin_vm_ssh))
-        .route("/v1/ssh/pin", delete(clear_ssh_pin))
+        .route("/v1/ssh/pin", get(get_ssh_pin).post(pin_ssh_body).delete(clear_ssh_pin))
         .route("/v1/vms/:id/files", put(put_vm_file))
         .route("/v1/vms/:id/files/chunk", put(put_vm_file_chunk))
         .route("/v1/vms/:id/files/commit", post(commit_vm_file_chunks))
@@ -165,6 +166,8 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "paused_stop_secs": state.policy.paused_stop_secs,
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
+        "auto_resume_from_stopped": true,
+        "api_version": "2.1",
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
@@ -334,6 +337,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
+        "api_version": "2.1",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
@@ -582,6 +586,11 @@ async fn list_vms(State(state): State<AppState>) -> Result<Json<Value>, StatusCo
         .map(|vm| {
             let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
             json!({
+                "vmId": vm.id,
+                "id": vm.id,
+                "name": vm.name,
+                "project_id": vm.project_id,
+                "state": vm.state.as_str(),
                 "vm": vm,
                 "remaining_cooldown_secs": cooldown,
             })
@@ -1114,16 +1123,24 @@ async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(
     if rt.client_for(&vm.id).await.is_some() {
         return Ok(());
     }
-    // Transparent auto-resume for Paused VMs (or any VM with a memory snapshot) — fixes B1!
+    // Transparent auto-resume for Paused (memory restore ~212ms) and Stopped VMs (cold boot ~1.0s) — N3!
     if vm.state == VmState::Paused || rt.mem_snapshot_exists(&vm.id).await {
         resume_vm_impl(state, &vm.id).await?;
-        emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id }));
+        emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id, "mode": "memory_snapshot_restore" }));
+        return Ok(());
+    }
+    if vm.state == VmState::Stopped && vm.volume_path.is_some() {
+        resume_vm_impl(state, &vm.id).await?;
+        emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id, "mode": "cold_boot" }));
         return Ok(());
     }
     Err((
         StatusCode::CONFLICT,
         json!({
-            "error": format!("vm {} is {} (not running); call POST /v1/vms/{}/resume first", vm.id, vm.state.as_str(), vm.id),
+            "error": format!(
+                "vm {} is {} (not running); call MCP tool sandbox_resume or POST /v1/vms/{}/resume first",
+                vm.id, vm.state.as_str(), vm.id
+            ),
             "state": vm.state.as_str(),
             "vmId": vm.id,
         }),
@@ -1166,6 +1183,10 @@ async fn exec_vm_with_options(
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
             duration_ms: None,
             created_at: now,
             updated_at: now,
@@ -1329,6 +1350,47 @@ async fn exec_vm_with_options(
             "detachedPid": detached_pid
         }),
     ))
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    #[serde(default)]
+    vm_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default = "default_logs_limit")]
+    limit: i64,
+}
+
+async fn list_all_tasks(
+    State(state): State<AppState>,
+    Query(q): Query<TasksQuery>,
+) -> impl IntoResponse {
+    match state
+        .store
+        .list_exec_tasks(q.vm_id.as_deref(), q.status.as_deref(), q.limit)
+        .await
+    {
+        Ok(tasks) => (StatusCode::OK, Json(json!({ "tasks": tasks }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn purge_vm_tasks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.purge_exec_tasks(Some(&id)).await {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "vmId": id, "purged": deleted }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn purge_all_tasks(State(state): State<AppState>) -> impl IntoResponse {
+    match state.store.purge_exec_tasks(None).await {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "purged": deleted }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 async fn list_vm_tasks(
@@ -1525,11 +1587,50 @@ async fn pin_vm_ssh(
     (StatusCode::OK, Json(json!({ "pinnedVmId": vm.id, "port": 2222 })))
 }
 
+#[derive(Deserialize)]
+struct PinSshRequest {
+    vm_id: Option<String>,
+}
+
+async fn get_ssh_pin(State(state): State<AppState>) -> impl IntoResponse {
+    let pinned = match state.runtime {
+        Some(ref rt) => rt.pinned_ssh_vm().await,
+        None => None,
+    };
+    (StatusCode::OK, Json(json!({ "pinnedVmId": pinned, "port": 2222 })))
+}
+
+async fn pin_ssh_body(
+    State(state): State<AppState>,
+    Json(req): Json<PinSshRequest>,
+) -> impl IntoResponse {
+    match req.vm_id {
+        Some(ref vm_id) if !vm_id.trim().is_empty() => {
+            let vm = match state.store.get_vm(vm_id).await {
+                Ok(Some(v)) => v,
+                Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+            };
+            if let Some(ref rt) = state.runtime {
+                rt.pin_ssh_vm(&vm.id).await;
+            }
+            emit_event(&state, "ssh_target_pinned", json!({ "vm_id": vm.id }));
+            (StatusCode::OK, Json(json!({ "pinnedVmId": vm.id, "port": 2222 })))
+        }
+        _ => {
+            if let Some(ref rt) = state.runtime {
+                rt.clear_pinned_ssh_vm().await;
+            }
+            (StatusCode::OK, Json(json!({ "pinnedVmId": Value::Null, "port": 2222 })))
+        }
+    }
+}
+
 async fn clear_ssh_pin(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(ref rt) = state.runtime {
         rt.clear_pinned_ssh_vm().await;
     }
-    (StatusCode::OK, Json(json!({ "pinnedVmId": Value::Null })))
+    (StatusCode::OK, Json(json!({ "pinnedVmId": Value::Null, "port": 2222 })))
 }
 
 #[derive(Deserialize)]
@@ -1698,21 +1799,220 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
             "id": id,
             "result": {
                 "tools": [
-                    { "name": "project_warmup", "description": "Trigger incremental project dependency warmup" },
-                    { "name": "sandbox_acquire", "description": "Acquire an isolated L2 MicroVM sandbox" },
-                    { "name": "sandbox_fork", "description": "Fork 1-5 sandboxes via host CoW cold boot" },
-                    { "name": "sandbox_exec", "description": "Execute a command inside a sandbox (auto-resumes paused VM; supports async, timeout_secs, detach)" },
-                    { "name": "sandbox_exec_async", "description": "Start a background command inside a sandbox and return taskId immediately" },
-                    { "name": "sandbox_task_status", "description": "Query status and output of an async sandbox task" },
-                    { "name": "sandbox_task_cancel", "description": "Cancel a running async task and kill its guest process group" },
-                    { "name": "sandbox_lease", "description": "Create or renew an activity keepalive lease for a sandbox" },
-                    { "name": "sandbox_snapshot", "description": "Create a named CoW snapshot" },
-                    { "name": "sandbox_rollback", "description": "Roll back a sandbox in place" },
-                    { "name": "sandbox_suspend", "description": "Suspend a sandbox" },
-                    { "name": "sandbox_resume", "description": "Resume a sandbox" },
-                    { "name": "sandbox_delete", "description": "Delete a sandbox (requires name confirmation)" },
-                    { "name": "project_fast_check", "description": "Run declared lint/check command with build queue semaphore" },
-                    { "name": "project_fast_test", "description": "Run declared test command with build queue semaphore" }
+                    {
+                        "name": "project_warmup",
+                        "description": "Trigger incremental project dependency warmup",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Registered project ID" }
+                            },
+                            "required": ["project_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_acquire",
+                        "description": "Acquire an isolated L2 MicroVM sandbox (auto-clones latest project warmup snapshot)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Project ID (default: default)" },
+                                "branch": { "type": "string", "description": "Git branch label (default: main)" },
+                                "name": { "type": "string", "description": "Optional unique VM name" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "sandbox_fork",
+                        "description": "Fork 1-5 sandboxes via host CoW cold boot",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Source VM ID or name" },
+                                "count": { "type": "integer", "minimum": 1, "maximum": 5, "description": "Number of forked VMs (default: 1)" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_exec",
+                        "description": "Synchronous-first command execution (auto-resumes paused or stopped VM). Prefer sandbox_exec_async for builds/tests that may exceed 60-300s.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "cmd": { "type": "string", "description": "Shell command to execute inside /data/workspace" },
+                                "is_build": { "type": "boolean", "description": "Acquire a build semaphore slot (default: false)" },
+                                "async": { "type": "boolean", "description": "Compat alias for sandbox_exec_async (default: false)" },
+                                "timeout_secs": { "type": "integer", "description": "Optional timeout; kills guest process group on expiry (exit 124)" },
+                                "detach": { "type": "boolean", "description": "Detach stdio and return detachedPid immediately (default: false)" }
+                            },
+                            "required": ["vm_id", "cmd"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_exec_async",
+                        "description": "Preferred async runner for long builds/tests: starts a background task, auto-resumes paused/stopped VM, and returns taskId immediately",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "cmd": { "type": "string", "description": "Shell command to execute inside /data/workspace" },
+                                "is_build": { "type": "boolean", "description": "Acquire a build semaphore slot (default: false)" },
+                                "timeout_secs": { "type": "integer", "description": "Optional timeout; kills guest process group on expiry" }
+                            },
+                            "required": ["vm_id", "cmd"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_task_status",
+                        "description": "Query status, exit code, output, and truncation flags of an async sandbox task",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "task_id": { "type": "string", "description": "Task ID returned by sandbox_exec_async" }
+                            },
+                            "required": ["task_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_task_cancel",
+                        "description": "Cancel a running async task and kill its guest process group (SIGTERM -> SIGKILL)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "task_id": { "type": "string", "description": "Task ID to cancel" }
+                            },
+                            "required": ["task_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_tasks_list",
+                        "description": "List async exec tasks with optional vm_id and status filters",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Optional VM ID filter" },
+                                "status": { "type": "string", "description": "Optional status filter (queued|running|succeeded|failed|timed_out|cancelled)" },
+                                "limit": { "type": "integer", "description": "Max rows to return (default: 50, max: 200)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "sandbox_task_purge",
+                        "description": "Delete completed/terminal async task records (optionally scoped to one vm_id)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Optional VM ID to purge; omit to purge all completed tasks" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "sandbox_lease",
+                        "description": "Create or renew an activity keepalive lease for a sandbox",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "task_id": { "type": "string", "description": "Lease identifier (default: mcp-default)" },
+                                "ttl_seconds": { "type": "integer", "description": "TTL in seconds (default: 3600)" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_pin_ssh",
+                        "description": "Pin the dynamic boxd-ssh TCP relay (port 2222) to a specific VM id, or clear pin when vm_id is omitted",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "VM ID or name to pin; omit or null to clear pin" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "sandbox_snapshot",
+                        "description": "Create a named CoW disk snapshot",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "name": { "type": "string", "description": "Snapshot name (default: snap)" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_rollback",
+                        "description": "Roll back a sandbox disk in place to a named or latest snapshot",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "snapshot_name": { "type": "string", "description": "Optional snapshot name (default: latest)" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_suspend",
+                        "description": "Suspend a sandbox (creates same-VM zstd memory snapshot when under cap)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_resume",
+                        "description": "Resume a paused or stopped sandbox",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" }
+                            },
+                            "required": ["vm_id"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_delete",
+                        "description": "Delete a sandbox (requires confirmation matching id or name; frees name for reuse)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "confirm": { "type": "string", "description": "Must match vm_id or VM name" }
+                            },
+                            "required": ["vm_id", "confirm"]
+                        }
+                    },
+                    {
+                        "name": "project_fast_check",
+                        "description": "Run declared lint/check command with build queue semaphore",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Registered project ID" },
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" }
+                            },
+                            "required": ["project_id", "vm_id"]
+                        }
+                    },
+                    {
+                        "name": "project_fast_test",
+                        "description": "Run declared test command with build queue semaphore",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Registered project ID" },
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" }
+                            },
+                            "required": ["project_id", "vm_id"]
+                        }
+                    }
                 ]
             }
         })),
@@ -1759,6 +2059,43 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                 "sandbox_task_cancel" => {
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
                     cancel_task_impl(&state, task_id).await
+                }
+                "sandbox_tasks_list" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str());
+                    let status = args.get("status").and_then(|v| v.as_str());
+                    let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+                    match state.store.list_exec_tasks(vm_id, status, limit).await {
+                        Ok(tasks) => Ok((StatusCode::OK, json!({ "tasks": tasks }))),
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
+                }
+                "sandbox_task_purge" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str());
+                    match state.store.purge_exec_tasks(vm_id).await {
+                        Ok(purged) => Ok((StatusCode::OK, json!({ "purged": purged, "vmId": vm_id }))),
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
+                }
+                "sandbox_pin_ssh" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+                    match vm_id {
+                        Some(id_or_name) => match state.store.get_vm(id_or_name).await {
+                            Ok(Some(vm)) => {
+                                if let Some(ref rt) = state.runtime {
+                                    rt.pin_ssh_vm(&vm.id).await;
+                                }
+                                Ok((StatusCode::OK, json!({ "pinnedVmId": vm.id, "port": 2222 })))
+                            }
+                            Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+                            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                        },
+                        None => {
+                            if let Some(ref rt) = state.runtime {
+                                rt.clear_pinned_ssh_vm().await;
+                            }
+                            Ok((StatusCode::OK, json!({ "pinnedVmId": Value::Null, "port": 2222 })))
+                        }
+                    }
                 }
                 "sandbox_lease" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");

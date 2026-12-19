@@ -7,6 +7,7 @@ use thiserror::Error;
 
 const MAX_EXEC_LOG_BYTES: usize = 64 * 1024;
 const MAX_EXEC_LOGS_PER_VM: i64 = 200;
+const MAX_EXEC_TASKS_PER_VM: i64 = 200;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -33,6 +34,10 @@ pub struct ExecTaskRecord {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_total_bytes: i64,
+    pub stderr_total_bytes: i64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
     pub duration_ms: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -158,6 +163,10 @@ impl BoxdStore {
                 exit_code INTEGER,
                 stdout TEXT NOT NULL DEFAULT '',
                 stderr TEXT NOT NULL DEFAULT '',
+                stdout_total_bytes INTEGER NOT NULL DEFAULT 0,
+                stderr_total_bytes INTEGER NOT NULL DEFAULT 0,
+                stdout_truncated INTEGER NOT NULL DEFAULT 0,
+                stderr_truncated INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -167,6 +176,15 @@ impl BoxdStore {
         )
         .execute(&self.pool)
         .await?;
+        // Safe idempotent column additions for existing databases upgraded from v2.0 (N1).
+        for col_sql in [
+            "ALTER TABLE exec_tasks ADD COLUMN stdout_total_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE exec_tasks ADD COLUMN stderr_total_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE exec_tasks ADD COLUMN stdout_truncated INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE exec_tasks ADD COLUMN stderr_truncated INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = sqlx::query(col_sql).execute(&self.pool).await;
+        }
         Ok(())
     }
 
@@ -551,11 +569,17 @@ impl BoxdStore {
     }
 
     pub async fn insert_exec_task(&self, task: &ExecTaskRecord) -> Result<()> {
+        let out_total = task.stdout.len() as i64;
+        let err_total = task.stderr.len() as i64;
+        let out_trunc = out_total > MAX_EXEC_LOG_BYTES as i64;
+        let err_trunc = err_total > MAX_EXEC_LOG_BYTES as i64;
         sqlx::query(
             r#"
             INSERT INTO exec_tasks (
-                id, vm_id, exec_id, command, is_build, status, exit_code, stdout, stderr, duration_ms, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                id, vm_id, exec_id, command, is_build, status, exit_code,
+                stdout, stderr, stdout_total_bytes, stderr_total_bytes, stdout_truncated, stderr_truncated,
+                duration_ms, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             "#,
         )
         .bind(&task.id)
@@ -567,11 +591,29 @@ impl BoxdStore {
         .bind(task.exit_code.map(i64::from))
         .bind(truncate_utf8(&task.stdout, MAX_EXEC_LOG_BYTES))
         .bind(truncate_utf8(&task.stderr, MAX_EXEC_LOG_BYTES))
+        .bind(out_total)
+        .bind(err_total)
+        .bind(if out_trunc { 1i64 } else { 0i64 })
+        .bind(if err_trunc { 1i64 } else { 0i64 })
         .bind(task.duration_ms)
         .bind(task.created_at.to_rfc3339())
         .bind(task.updated_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
+
+        // Enforce per-VM task retention cap (N6).
+        let _ = sqlx::query(
+            r#"
+            DELETE FROM exec_tasks
+            WHERE vm_id = ?1 AND status NOT IN ('queued', 'running') AND id NOT IN (
+                SELECT id FROM exec_tasks WHERE vm_id = ?1 ORDER BY created_at DESC LIMIT ?2
+            )
+            "#,
+        )
+        .bind(&task.vm_id)
+        .bind(MAX_EXEC_TASKS_PER_VM)
+        .execute(&self.pool)
+        .await;
         Ok(())
     }
 
@@ -585,17 +627,28 @@ impl BoxdStore {
         duration_ms: Option<i64>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let out_total = stdout.len() as i64;
+        let err_total = stderr.len() as i64;
+        let out_trunc = out_total > MAX_EXEC_LOG_BYTES as i64;
+        let err_trunc = err_total > MAX_EXEC_LOG_BYTES as i64;
         sqlx::query(
             r#"
             UPDATE exec_tasks
-            SET status = ?1, exit_code = ?2, stdout = ?3, stderr = ?4, duration_ms = ?5, updated_at = ?6
-            WHERE id = ?7
+            SET status = ?1, exit_code = ?2, stdout = ?3, stderr = ?4,
+                stdout_total_bytes = ?5, stderr_total_bytes = ?6,
+                stdout_truncated = ?7, stderr_truncated = ?8,
+                duration_ms = ?9, updated_at = ?10
+            WHERE id = ?11
             "#,
         )
         .bind(status)
         .bind(exit_code.map(i64::from))
         .bind(truncate_utf8(stdout, MAX_EXEC_LOG_BYTES))
         .bind(truncate_utf8(stderr, MAX_EXEC_LOG_BYTES))
+        .bind(out_total)
+        .bind(err_total)
+        .bind(if out_trunc { 1i64 } else { 0i64 })
+        .bind(if err_trunc { 1i64 } else { 0i64 })
         .bind(duration_ms)
         .bind(&now)
         .bind(id)
@@ -613,14 +666,65 @@ impl BoxdStore {
     }
 
     pub async fn list_vm_exec_tasks(&self, vm_id: &str, limit: i64) -> Result<Vec<ExecTaskRecord>> {
-        let rows = sqlx::query(
-            "SELECT * FROM exec_tasks WHERE vm_id = ?1 ORDER BY created_at DESC LIMIT ?2",
-        )
-        .bind(vm_id)
-        .bind(limit.clamp(1, 200))
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_exec_tasks(Some(vm_id), None, limit).await
+    }
+
+    pub async fn list_exec_tasks(
+        &self,
+        vm_id: Option<&str>,
+        status: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ExecTaskRecord>> {
+        let lim = limit.clamp(1, 200);
+        let rows = match (vm_id, status) {
+            (Some(v), Some(s)) => {
+                sqlx::query("SELECT * FROM exec_tasks WHERE vm_id = ?1 AND status = ?2 ORDER BY created_at DESC LIMIT ?3")
+                    .bind(v)
+                    .bind(s)
+                    .bind(lim)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (Some(v), None) => {
+                sqlx::query("SELECT * FROM exec_tasks WHERE vm_id = ?1 ORDER BY created_at DESC LIMIT ?2")
+                    .bind(v)
+                    .bind(lim)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, Some(s)) => {
+                sqlx::query("SELECT * FROM exec_tasks WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2")
+                    .bind(s)
+                    .bind(lim)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, None) => {
+                sqlx::query("SELECT * FROM exec_tasks ORDER BY created_at DESC LIMIT ?1")
+                    .bind(lim)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
         Ok(rows.into_iter().map(row_to_exec_task).collect())
+    }
+
+    /// Removes completed/terminal tasks (`succeeded`, `failed`, `timed_out`, `cancelled`) — N6.
+    pub async fn purge_exec_tasks(&self, vm_id: Option<&str>) -> Result<u64> {
+        let res = match vm_id {
+            Some(v) => {
+                sqlx::query("DELETE FROM exec_tasks WHERE vm_id = ?1 AND status NOT IN ('queued', 'running')")
+                    .bind(v)
+                    .execute(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("DELETE FROM exec_tasks WHERE status NOT IN ('queued', 'running')")
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(res.rows_affected())
     }
 
     pub async fn list_exec_logs(&self, vm_id: &str, limit: i64) -> Result<Vec<ExecLogRecord>> {
@@ -650,6 +754,8 @@ impl BoxdStore {
 fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
     let is_build_i: i64 = r.get("is_build");
     let exit_i: Option<i64> = r.get("exit_code");
+    let out_trunc_i: i64 = r.get("stdout_truncated");
+    let err_trunc_i: i64 = r.get("stderr_truncated");
     ExecTaskRecord {
         id: r.get("id"),
         vm_id: r.get("vm_id"),
@@ -660,6 +766,10 @@ fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
         exit_code: exit_i.map(|v| v as i32),
         stdout: r.get("stdout"),
         stderr: r.get("stderr"),
+        stdout_total_bytes: r.get("stdout_total_bytes"),
+        stderr_total_bytes: r.get("stderr_total_bytes"),
+        stdout_truncated: out_trunc_i != 0,
+        stderr_truncated: err_trunc_i != 0,
         duration_ms: r.get("duration_ms"),
         created_at: parse_ts(r.get("created_at")),
         updated_at: parse_ts(r.get("updated_at")),

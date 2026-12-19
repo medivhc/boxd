@@ -141,8 +141,8 @@ export BOXD_API_TOKEN="<由用户提供>"
   - 允许访问 `http://172.16.0.1:7421/forward`（**宿主机凭证代理**，见第 4.6 节）。
   - 允许通过阿里 DNS（`223.5.5.5`/`119.29.29.29`）访问公网国内镜像（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。
   - **禁止**访问 `172.16.0.1:7420`（控制面）、`172.16.0.1:22`（L1 SSH）、其他 L2 VM、私网段与 DoT `853`。
-- **可用 MCP 工具（15/15 已接通）**：新增 `sandbox_exec_async`、`sandbox_task_status`、`sandbox_task_cancel`、`sandbox_lease`（完整列表见第 5 节）。
-- **已修复历史痛点（v2 升级）**：`exec` 会自动刷新活跃度并对已 `paused` 的 VM **透明热恢复**；长任务支持 **`async: true`**（持久化 `task_id`）、**`timeout_secs`**（超时杀进程组返回 `504`，零僵尸进程）与 **`detach: true`**；删除后的 VM `name` 自动释放可复用（重复在线名返回 `409`）。
+- **可用 MCP 工具（18/18 已接通，含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **已修复历史痛点（v2.1 升级）**：`exec` 自动刷新活跃度并对 `paused` **及 `stopped`** VM 透明自动恢复；异步任务支持 `stdout_truncated` / `stdout_total_bytes` 截断标志与任务列表/清理；删除后的 VM `name` 自动释放可复用（在线撞名返回 `409`）；`POST /v1/ssh/pin {"vm_id": ...}` 可对称钉住 SSH 2222 端口。
 
 ### 4.2 创建沙箱（REST）
 
@@ -274,17 +274,20 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_exec","arguments":{"vm_id":"'"$VM_ID"'","cmd":"echo MCP_OK","is_build":false}}}'
 ```
 
-可用工具一览（15/15 已接通）：
+可用工具一览（18/18 已接通，均含标准 `inputSchema`）：
 
 | 工具名 | 必填参数 | 可选参数 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `sandbox_acquire` | - | `project_id`, `branch`, `name` | 获取沙箱（自动克隆预热快照） |
 | `sandbox_fork` | `vm_id` | `count` | 纯磁盘 CoW 冷启动 Fork |
-| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | 执行命令（自动唤醒 `paused` VM；支持异步/超时杀进程组/后台脱离） |
-| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | 立即返回 `taskId`，后台运行长构建/测试 |
-| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、退出码与输出 |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
+| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长构建/测试 |
+| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、退出码、输出与截断标志 |
 | `sandbox_task_cancel` | `task_id` | - | 取消异步任务并向进程组发送 `SIGTERM`/`SIGKILL` |
+| `sandbox_tasks_list` | - | `vm_id`, `status`, `limit` | 按条件列出异步任务 |
+| `sandbox_task_purge` | - | `vm_id` | 清理已结束的异步任务记录 |
 | `sandbox_lease` | `vm_id` | `task_id`, `ttl_seconds` | 创建/续期保活租约（默认 3600s） |
+| `sandbox_pin_ssh` | - | `vm_id` | 将 `2222` SSH 中继钉住到指定 VM（省略则解除） |
 | `sandbox_snapshot` | `vm_id` | `name` | 创建命名 CoW 快照 |
 | `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚快照 |
 | `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照） |

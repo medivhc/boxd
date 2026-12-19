@@ -7,8 +7,8 @@
 
 | 方法 | 路径 | 说明 | 关键返回字段 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
-| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `pinned_ssh_vm` |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.1"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.1"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
 | `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
 
 ## 2. 受保护 REST 端点（需要 `BOXD_API_TOKEN`）
@@ -26,7 +26,7 @@
 
 | 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `GET` | `/v1/vms` | - | `200` | `{ "vms": [{ "vm": VmRecord, "remaining_cooldown_secs" }] }` |
+| `GET` | `/v1/vms` | - | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "vm": VmRecord, "remaining_cooldown_secs" }] }`（同时保留顶层兼容字段与嵌套对象） |
 | `POST` | `/v1/vms` | 可选头 `Idempotency-Key`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?" }`（默认 `branch="main"`, `vcpus=4`, `mem_mib=2048`） | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（默认 `4`）稀疏卷；幂等冲突返回 `409` |
 | `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
 | `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
@@ -43,12 +43,17 @@
 
 | 方法 | 路径 | 请求体 / 查询参数 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `POST` | `/v1/vms/:id/exec` | `{ "cmd": "...", "is_build": false, "async": false, "timeout_secs": null, "detach": false }` | `200` / `202` / `504` | 自动唤醒 `paused` VM 并刷新活跃度；`async=true` 返回 `202` + `taskId` 持久化后台任务；`timeout_secs` 超时杀进程组返回 `504`；`detach=true` 脱离 stdio 立即返回 `detachedPid` |
-| `GET` | `/v1/vms/:id/tasks` | 查询参数 `limit` | `200` | `{ "tasks": [ExecTaskRecord] }` |
-| `GET` | `/v1/tasks/:task_id` | - | `200` | 返回异步任务状态（`queued`/`running`/`succeeded`/`failed`/`timed_out`/`cancelled`）与输出 |
+| `POST` | `/v1/vms/:id/exec` | `{ "cmd": "...", "is_build": false, "async": false, "timeout_secs": null, "detach": false }` | `200` / `202` / `504` | 自动唤醒 `paused` 或 `stopped` VM 并刷新活跃度；`async=true` 返回 `202` + `taskId` 持久化后台任务；`timeout_secs` 超时杀进程组返回 `504`；`detach=true` 脱离 stdio 立即返回 `detachedPid` |
+| `GET` | `/v1/tasks` | 查询参数 `vm_id`, `status`, `limit` | `200` | `{ "tasks": [ExecTaskRecord] }`（含 `stdout_total_bytes`、`stdout_truncated`、`stderr_total_bytes`、`stderr_truncated`） |
+| `DELETE` | `/v1/tasks` | - | `200` | 清理所有已结束（非 `queued`/`running`）任务记录 |
+| `GET` | `/v1/vms/:id/tasks` | 查询参数 `limit` | `200` | `{ "tasks": [ExecTaskRecord] }`（每 VM 自动最多留存 200 条） |
+| `DELETE` | `/v1/vms/:id/tasks` | - | `200` | 清理该 VM 所有已结束任务记录 |
+| `GET` | `/v1/tasks/:task_id` | - | `200` | 返回异步任务状态与输出（含 `stdout_truncated`、`stdout_total_bytes`、`stderr_truncated`、`stderr_total_bytes`） |
 | `POST` | `/v1/tasks/:task_id/cancel` | - | `200` | 取消任务并向 Guest `exec_id` 进程组发送 `SIGTERM`→`SIGKILL` |
 | `GET` | `/v1/vms/:id/ssh` | - | `200` | `{ "vmId", "user": "root", "host": "127.0.0.1", "port": 2222, "guestIp", "pinned", "nexusService": "boxd-l1/boxd-ssh" }` |
 | `POST` | `/v1/vms/:id/ssh/pin` | - | `200` | 将 `127.0.0.1:2222` SSH 中继钉住到指定 VM |
+| `GET` | `/v1/ssh/pin` | - | `200` | 查询当前钉住的 VM ID |
+| `POST` | `/v1/ssh/pin` | `{ "vm_id": "vm-xxx" }`（为空/null 则取消） | `200` | 对称设置/取消 `127.0.0.1:2222` 钉住目标 |
 | `DELETE` | `/v1/ssh/pin` | - | `200` | 取消钉住，恢复路由到最新活跃 VM |
 | `PUT` | `/v1/vms/:id/files` | `{ "path": "/data/workspace/...", "content": "..." }` | `200` | 严格限制 `/data/workspace/` 且禁止 `..`，违规返回 `400` |
 | `PUT` | `/v1/vms/:id/files/chunk` | 查询参数 `upload_id`, `index`；请求体为原始二进制字节 | `200` | 校验 VM 存在与路径段安全，写入 `/var/lib/boxd/uploads/<id>/<upload_id>/<index:06>.part` |
@@ -73,20 +78,23 @@
 
 状态码：`400` 非 `https://` 或非法 host；`401` 无效或已吊销令牌；`403` 域名或路径不在白名单；`502` 上游 curl 失败。
 
-## 4. MCP JSON-RPC 工具参考（15 个）
+## 4. MCP JSON-RPC 工具参考（18 个，全量含 `inputSchema`）
 
-端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`、`tools/call`。
+端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`（返回完整 JSON Schema `inputSchema`）、`tools/call`。
 
 | 工具名 | 必填参数 | 可选参数 | 行为 |
 | :--- | :--- | :--- | :--- |
 | `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线（同 `POST /v1/projects/:id/warmup`） |
 | `sandbox_acquire` | - | `project_id`（默认 `"default"`）, `branch`（默认 `"main"`）, `name` | 创建或克隆预热快照获得隔离 L2 |
 | `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork |
-| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | 自动唤醒 `paused` VM 并执行命令 |
-| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | 立即返回 `taskId`，后台运行长任务 |
-| `sandbox_task_status` | `task_id` | - | 查询异步任务状态与输出 |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
+| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长任务 |
+| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、输出与截断标志（`stdout_truncated`/`stdout_total_bytes`） |
 | `sandbox_task_cancel` | `task_id` | - | 取消异步任务并杀进程组防僵尸 |
+| `sandbox_tasks_list` | - | `vm_id`, `status`, `limit` | 按条件列出异步任务 |
+| `sandbox_task_purge` | - | `vm_id` | 清理已完成/已结束任务记录 |
 | `sandbox_lease` | `vm_id` | `task_id`, `ttl_seconds`（默认 `3600`） | 创建或续期保活租约 |
+| `sandbox_pin_ssh` | - | `vm_id` | 将 `2222` SSH 中继钉住到指定 VM（省略则解除） |
 | `sandbox_snapshot` | `vm_id` | `name`（默认 `"snap"`） | 创建命名 CoW 磁盘快照 |
 | `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚至指定或最新快照 |
 | `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照进入 `paused`） |

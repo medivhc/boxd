@@ -403,6 +403,38 @@ impl BoxdStore {
         Ok(())
     }
 
+    pub async fn get_operation(&self, id: &str) -> Result<Option<OperationRecord>> {
+        let row = sqlx::query("SELECT * FROM operations WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| OperationRecord {
+            id: r.get("id"),
+            idempotency_key: r.get("idempotency_key"),
+            request_hash: r.get("request_hash"),
+            resource_id: r.get("resource_id"),
+            kind: r.get("kind"),
+            status: r.get("status"),
+            result_json: r.get("result_json"),
+            created_at: parse_ts(r.get("created_at")),
+        }))
+    }
+
+    pub async fn update_operation_status(
+        &self,
+        id: &str,
+        status: &str,
+        result_json: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE operations SET status = ?1, result_json = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(result_json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Persists an exec log capped at 64 KiB stdout/stderr and retains only the latest 200 entries per VM.
     pub async fn record_exec_log(
         &self,

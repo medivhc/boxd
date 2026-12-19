@@ -138,7 +138,17 @@
   - `POST /v1/projects` 成功注册真实 [nexus-next.toml](../.boxd/nexus-next.toml)，`POST /v1/projects/medivhc-nexus-next/warmup` 返回 `202 Accepted`。
   - 升级内置 `/ui`（状态水位、新建/休眠/唤醒/回滚/日志/销毁、实时 SSE 事件流），已部署并经 `GET /ui` 实测可用。
 
-## 14. 当前组件与代码状态
+## 14. 异步 Warmup 流水线、文件上传与全量 11/11 MCP 实测（`Runtime-verified`）
+
+- **实测捕获并修复 Warmup 快照脏页丢失问题**：初版 `warmup_project_impl` 直接 `kill` Firecracker 后拍快照，导致新克隆 VM 读不到未刷盘的 `warmed.txt`；已在停机快照前强制执行 `sync` + `fsfreeze()`（[boxd-api](../crates/boxd-api/src/lib.rs)）。
+- **线上 `boxd-server.service` 实测**：
+  - `POST /v1/projects/live-warm-demo/warmup` → `GET /v1/operations/:id` 轮询至 **`succeeded`**（`snap-5711ad57bd` 之后重跑生成新快照）。
+  - `POST /v1/vms` 自动克隆预热 `btrfs` 快照 → 新 VM 直接继承 **`WARMED_BY_PIPELINE_OK`**。
+  - `PUT /v1/vms/:id/files`：`/etc/evil` → **HTTP `400`**（防穿越生效）；`/data/workspace/pushed.txt` → **`FILE_UPLOAD_OK`**。
+  - `POST /mcp` `tools/call` `project_fast_check`：**`exitCode=0`（`3 ms`）**，输出 `WARMED_BY_PIPELINE_OK\nFILE_UPLOAD_OK`。
+  - 删除后 `br-boxd-l2` 残留 TAP → **`0`**。
+
+## 15. 当前组件与代码状态
 
 - **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，含 `CONFIG_IP_PNP`）。
 - **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`、`rustfs.service`、`boxd-server.service` 均 `active`/`enabled`。

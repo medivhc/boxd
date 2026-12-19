@@ -44,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/v1/projects", get(list_projects).post(upsert_project))
         .route("/v1/projects/:id/warmup", post(warmup_project))
+        .route("/v1/operations/:id", get(get_operation))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/:id", get(get_vm).delete(delete_vm))
         .route("/v1/vms/:id/snapshots", get(list_vm_snapshots).post(create_vm_snapshot))
@@ -52,6 +53,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/suspend", post(suspend_vm))
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
+        .route("/v1/vms/:id/files", put(put_vm_file))
         .route("/v1/vms/:id/secrets", post(inject_vm_secret))
         .route("/v1/vms/:id/capabilities", post(register_vm_capability))
         .route("/v1/cred-proxy/authorize", post(authorize_capability))
@@ -165,34 +167,163 @@ async fn upsert_project(
     )
 }
 
-async fn warmup_project(
+async fn get_operation(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let existing = match state.store.get_project_toml(&id).await {
+    match state.store.get_operation(&id).await {
+        Ok(Some(op)) => (StatusCode::OK, Json(json!(op))),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "operation not found" }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let existing = match state.store.get_project_toml(id).await {
         Ok(Some(t)) => t,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "project not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    let spec = ProjectSpec::from_toml_str(&existing)
+        .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?;
+
     let op_id = format!("op-{}", Uuid::new_v4().simple());
     let op = OperationRecord {
         id: op_id.clone(),
         idempotency_key: None,
         request_hash: request_hash(&existing),
-        resource_id: id.clone(),
+        resource_id: id.to_string(),
         kind: "warmup".into(),
         status: "accepted".into(),
         result_json: None,
         created_at: Utc::now(),
     };
-    if let Err(e) = state.store.insert_operation(&op).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
-    }
-    emit_event(&state, "warmup_accepted", json!({ "project_id": id, "operation_id": op_id }));
-    (
+    state
+        .store
+        .insert_operation(&op)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    emit_event(state, "warmup_accepted", json!({ "project_id": id, "operation_id": op_id }));
+
+    // Spawn async warmup pipeline holding one BuildSemaphore permit.
+    let bg_state = state.clone();
+    let bg_op = op_id.clone();
+    let bg_proj = id.to_string();
+    tokio::spawn(async move {
+        let _permit = bg_state.build_sem.acquire().await;
+        let _ = bg_state.store.update_operation_status(&bg_op, "running", None).await;
+        emit_event(&bg_state, "warmup_started", json!({ "project_id": bg_proj, "operation_id": bg_op }));
+
+        let outcome: Result<Value, String> = async {
+            let vol = bg_state
+                .storage
+                .create_base_volume(&format!("warmup-{bg_proj}-{}", &Uuid::new_v4().simple().to_string()[..6]), 1)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut steps_done = Vec::new();
+
+            if let Some(ref rt) = bg_state.runtime {
+                let w_id = format!("warmup-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                rt.start_vm(
+                    &w_id,
+                    &vol.path,
+                    spec.runtime.default_vcpus,
+                    spec.runtime.default_mem_mib,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+                for step in &spec.warmup.steps {
+                    // Per P0 runtime finding: unset SCCACHE_S3_NO_CREDENTIALS if RW creds are supplied via env.
+                    let cmd = format!("unset SCCACHE_S3_NO_CREDENTIALS 2>/dev/null || true; {}", step.cmd);
+                    let resp = rt.exec(&w_id, &cmd).await.map_err(|e| {
+                        format!("step '{}' failed: {e}", step.name)
+                    })?;
+                    steps_done.push(json!({
+                        "name": step.name,
+                        "exitCode": resp.exit_code,
+                        "durationMs": resp.duration_ms
+                    }));
+                    emit_event(
+                        &bg_state,
+                        "warmup_step",
+                        json!({ "project_id": bg_proj, "operation_id": bg_op, "step": step.name, "exit_code": resp.exit_code }),
+                    );
+                    if resp.exit_code != 0 {
+                        rt.stop_vm(&w_id).await;
+                        let _ = bg_state.storage.destroy(&vol).await;
+                        return Err(format!("warmup step '{}' exited {}: {}", step.name, resp.exit_code, resp.stderr));
+                    }
+                }
+                // Flush dirty guest page cache and freeze `/data` before stopping & snapshotting
+                // so newly warmed files are guaranteed present on disk inside the CoW snapshot.
+                let _ = rt.exec(&w_id, "sync").await;
+                if let Some(client) = rt.client_for(&w_id).await {
+                    let _ = client.fsfreeze().await;
+                }
+                rt.stop_vm(&w_id).await;
+            } else {
+                for step in &spec.warmup.steps {
+                    steps_done.push(json!({ "name": step.name, "exitCode": 0, "mode": "mock" }));
+                }
+            }
+
+            let snap_tag = format!("proj-{bg_proj}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let snap = bg_state
+                .storage
+                .snapshot(&vol, &snap_tag)
+                .await
+                .map_err(|e| e.to_string())?;
+            let snap_rec = SnapshotRecord {
+                id: format!("snap-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                vm_or_project_id: bg_proj.clone(),
+                name: snap_tag,
+                backend: format!("{:?}", bg_state.storage.kind()),
+                handle_path: snap.path.to_string_lossy().to_string(),
+                created_at: Utc::now(),
+            };
+            bg_state
+                .store
+                .insert_snapshot(&snap_rec)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = bg_state.storage.destroy(&vol).await;
+            Ok(json!({ "snapshotId": snap_rec.id, "steps": steps_done }))
+        }
+        .await;
+
+        match outcome {
+            Ok(result) => {
+                let _ = bg_state
+                    .store
+                    .update_operation_status(&bg_op, "succeeded", Some(&result.to_string()))
+                    .await;
+                emit_event(&bg_state, "warmup_completed", json!({ "project_id": bg_proj, "operation_id": bg_op, "result": result }));
+            }
+            Err(err) => {
+                let payload = json!({ "error": err });
+                let _ = bg_state
+                    .store
+                    .update_operation_status(&bg_op, "failed", Some(&payload.to_string()))
+                    .await;
+                emit_event(&bg_state, "warmup_failed", json!({ "project_id": bg_proj, "operation_id": bg_op, "error": err }));
+            }
+        }
+    });
+
+    Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "operationId": op_id, "projectId": id, "status": "accepted" })),
-    )
+        json!({ "operationId": op_id, "projectId": id, "status": "accepted" }),
+    ))
+}
+
+async fn warmup_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match warmup_project_impl(&state, &id).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -735,6 +866,40 @@ async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> 
 }
 
 #[derive(Deserialize)]
+struct PutFileRequest {
+    path: String,
+    content: String,
+}
+
+async fn put_vm_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PutFileRequest>,
+) -> impl IntoResponse {
+    if !req.path.starts_with("/data/workspace/") || req.path.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "path must stay strictly inside /data/workspace/ without '..'" })),
+        );
+    }
+    let escaped_content = req.content.replace('\'', "'\\''");
+    let escaped_path = req.path.replace('\'', "'\\''");
+    let cmd = format!(
+        "mkdir -p \"$(dirname '{escaped_path}')\" && printf '%s' '{escaped_content}' > '{escaped_path}'"
+    );
+    match exec_vm_impl(&state, &id, &cmd, false).await {
+        Ok((code, mut body)) => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("writtenPath".into(), json!(req.path));
+                obj.insert("bytes".into(), json!(req.content.len()));
+            }
+            (code, Json(body))
+        }
+        Err((code, body)) => (code, Json(body)),
+    }
+}
+
+#[derive(Deserialize)]
 struct InjectSecretRequest {
     name: String,
     value: String,
@@ -992,6 +1157,32 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
                     let confirm = args.get("confirm").and_then(|v| v.as_str()).unwrap_or("");
                     delete_vm_impl(&state, vm_id, confirm).await
+                }
+                "project_warmup" => {
+                    let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                    warmup_project_impl(&state, project_id).await
+                }
+                "project_fast_check" | "project_fast_test" => {
+                    let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    match state.store.get_project_toml(project_id).await {
+                        Ok(Some(t)) => match ProjectSpec::from_toml_str(&t) {
+                            Ok(spec) => {
+                                let maybe_cmd = if tool == "project_fast_check" {
+                                    spec.verify.lint_cmd
+                                } else {
+                                    spec.verify.test_cmd
+                                };
+                                match maybe_cmd {
+                                    Some(cmd) => exec_vm_impl(&state, vm_id, &cmd, true).await,
+                                    None => Err((StatusCode::BAD_REQUEST, json!({ "error": format!("no verify command declared for {tool}") }))),
+                                }
+                            }
+                            Err(e) => Err((StatusCode::BAD_REQUEST, json!({ "error": e.to_string() }))),
+                        },
+                        Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "project not found" }))),
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
                 }
                 other => {
                     return Json(json!({

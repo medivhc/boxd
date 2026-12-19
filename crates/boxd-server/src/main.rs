@@ -1,9 +1,11 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use boxd_api::{AppState, build_router};
 use boxd_domain::scheduler::{BuildSemaphore, SchedulerPolicy};
+use boxd_foundation::runtime::{FirecrackerManager, FirecrackerPaths};
 use boxd_foundation::storage::{BtrfsReflinkBackend, CoWBackend, LocalCopyMockBackend, ZfsZvolBackend};
 use boxd_store::BoxdStore;
 use tokio::sync::broadcast;
@@ -26,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "sqlite:///var/lib/boxd/boxd.db?mode=rwc".to_string());
     let data_root = std::env::var("BOXD_DATA_ROOT").unwrap_or_else(|_| "/var/lib/boxd/storage".to_string());
     let storage_mode = std::env::var("BOXD_STORAGE_BACKEND").unwrap_or_else(|_| "btrfs".to_string());
+    let runtime_mode = std::env::var("BOXD_RUNTIME_MODE").unwrap_or_else(|_| "mock".to_string());
 
     // Single static Bearer token (per user decision #11).
     let auth_token = std::env::var("BOXD_API_TOKEN")
@@ -41,6 +44,27 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unsupported BOXD_STORAGE_BACKEND: {other}"),
     };
 
+    let runtime = match runtime_mode.as_str() {
+        "firecracker" => {
+            let mut paths = FirecrackerPaths::default();
+            if let Ok(v) = std::env::var("BOXD_FC_BIN") {
+                paths.firecracker_bin = PathBuf::from(v);
+            }
+            if let Ok(v) = std::env::var("BOXD_KERNEL_PATH") {
+                paths.kernel_path = PathBuf::from(v);
+            }
+            if let Ok(v) = std::env::var("BOXD_ROOTFS_PATH") {
+                paths.rootfs_ext4 = PathBuf::from(v);
+            }
+            if let Ok(v) = std::env::var("BOXD_RUNTIME_DIR") {
+                paths.runtime_dir = PathBuf::from(v);
+            }
+            Some(FirecrackerManager::new(paths))
+        }
+        "mock" => None,
+        other => anyhow::bail!("unsupported BOXD_RUNTIME_MODE: {other}"),
+    };
+
     let store = BoxdStore::connect(&db_url).await?;
     let policy = SchedulerPolicy::default();
     let build_sem = BuildSemaphore::new(policy.max_concurrent_builds);
@@ -49,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(AppState {
         store,
         storage,
+        runtime,
         policy,
         build_sem,
         auth_token,
@@ -56,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    tracing::info!("boxd-server listening on http://{bind_addr} (storage={storage_mode})");
+    tracing::info!("boxd-server listening on http://{bind_addr} (storage={storage_mode}, runtime={runtime_mode})");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;

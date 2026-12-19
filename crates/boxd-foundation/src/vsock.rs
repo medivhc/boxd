@@ -14,6 +14,8 @@ const MAX_RESPONSE_LEN: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum VsockError {
+    #[error("vsock guest port refused (closed before OK reply)")]
+    Refused,
     #[error("vsock handshake invalid response: {0}")]
     InvalidHandshake(String),
     #[error("vsock connect timed out after {0:?}")]
@@ -24,10 +26,12 @@ pub enum VsockError {
 
 impl VsockError {
     /// Returns true for errors that retrying during VM boot cannot fix.
+    /// Per `e2b-dev/runtime` (`envd_vsock.go`), an immediate EOF on `CONNECT`
+    /// simply means the guest listener has not started yet (transient).
     pub fn is_permanent(&self) -> bool {
         match self {
+            Self::Refused | Self::Timeout(_) => false,
             Self::InvalidHandshake(_) => true,
-            Self::Timeout(_) => false,
             Self::Io(err) => matches!(
                 err.raw_os_error(),
                 Some(libc::EACCES | libc::EPERM | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG)
@@ -77,9 +81,7 @@ pub fn connect_vsock(
         stream.set_read_timeout(Some(remaining(deadline, timeout)?))?;
         let n = stream.read(&mut byte)?;
         if n == 0 {
-            return Err(VsockError::InvalidHandshake(
-                "EOF before completing handshake".to_string(),
-            ));
+            return Err(VsockError::Refused);
         }
         resp.push(byte[0]);
         if byte[0] == b'\n' {

@@ -16,6 +16,7 @@ use boxd_domain::{
     scheduler::{BuildSemaphore, SchedulerPolicy},
     vm::{VmRecord, VmState},
 };
+use boxd_foundation::runtime::FirecrackerManager;
 use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
 use boxd_store::{BoxdStore, OperationRecord, SnapshotRecord, StoreError};
 use chrono::Utc;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 pub struct AppState {
     pub store: BoxdStore,
     pub storage: Arc<dyn CoWBackend>,
+    pub runtime: Option<FirecrackerManager>,
     pub policy: SchedulerPolicy,
     pub build_sem: BuildSemaphore,
     pub auth_token: String,
@@ -48,6 +50,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/suspend", post(suspend_vm))
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
+        .route("/v1/vms/:id/secrets", post(inject_vm_secret))
         .route("/v1/vms/:id/logs", get(list_vm_logs))
         .route("/v1/vms/:id/activity-leases/:task_id", put(upsert_lease))
         .route("/v1/events/stream", get(events_stream))
@@ -101,8 +104,14 @@ fn emit_event(state: &AppState, kind: &str, data: Value) {
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let active_vms = match state.runtime {
+        Some(ref rt) => rt.active_count().await,
+        None => 0,
+    };
     Json(json!({
         "status": "ok",
+        "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
+        "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
         "build_slots_available": state.build_sem.available(),
         "build_slots_capacity": state.build_sem.capacity(),
@@ -290,6 +299,13 @@ async fn provision_vm_record(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
     };
 
+    if let Some(ref rt) = state.runtime {
+        if let Err(e) = rt.start_vm(&vm_id, &vol_handle.path, req.vcpus, req.mem_mib).await {
+            let _ = state.storage.destroy(&vol_handle).await;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+        }
+    }
+
     let now = Utc::now();
     let vm = VmRecord {
         id: vm_id.clone(),
@@ -306,6 +322,9 @@ async fn provision_vm_record(
         created_at: now,
     };
     if let Err(e) = state.store.insert_vm(&vm).await {
+        if let Some(ref rt) = state.runtime {
+            rt.stop_vm(&vm_id).await;
+        }
         let _ = state.storage.destroy(&vol_handle).await;
         return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
     }
@@ -425,13 +444,21 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
             kind: state.storage.kind(),
         };
         let tag = format!("fork-{}-{}", src.id, &Uuid::new_v4().simple().to_string()[..8]);
-        Some(
-            state
-                .storage
-                .snapshot(&vol, &tag)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
-        )
+        let snap_res = if let Some(ref rt) = state.runtime {
+            if let Some(client) = rt.client_for(&src.id).await {
+                let st = state.storage.clone();
+                let vol_c = vol.clone();
+                let tag_c = tag.clone();
+                client
+                    .with_fsfreeze(move || async move { st.snapshot(&vol_c, &tag_c).await })
+                    .await
+            } else {
+                state.storage.snapshot(&vol, &tag).await
+            }
+        } else {
+            state.storage.snapshot(&vol, &tag).await
+        };
+        Some(snap_res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?)
     } else {
         None
     };
@@ -463,11 +490,18 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
             fork_of: Some(src.id.clone()),
             vcpus: src.vcpus,
             mem_mib: src.mem_mib,
-            volume_path: child_vol,
+            volume_path: child_vol.clone(),
             last_active_at: now,
             last_started_at: now,
             created_at: now,
         };
+        if let Some(ref rt) = state.runtime {
+            if let Some(ref vp) = child_vol {
+                if let Err(e) = rt.start_vm(&vm_id, std::path::Path::new(vp), src.vcpus, src.mem_mib).await {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+                }
+            }
+        }
         if state.store.insert_vm(&child).await.is_ok() {
             created.push(vm_id);
         }
@@ -507,6 +541,9 @@ async fn restore_vm(
         Some(ref name) => state.store.get_snapshot_by_name(&vm.id, name).await,
         None => state.store.get_latest_snapshot(&vm.id).await,
     };
+    if let Some(ref rt) = state.runtime {
+        rt.stop_vm(&vm.id).await;
+    }
     if let (Ok(Some(s)), Some(vp)) = (snap, vm.volume_path.clone()) {
         let vol = VolumeHandle {
             id: vm.id.clone(),
@@ -519,6 +556,11 @@ async fn restore_vm(
             kind: state.storage.kind(),
         };
         if let Err(e) = state.storage.rollback(&vol, &sh).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+        }
+    }
+    if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
+        if let Err(e) = rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib).await {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
         }
     }
@@ -536,6 +578,9 @@ async fn suspend_vm(
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     };
+    if let Some(ref rt) = state.runtime {
+        rt.stop_vm(&vm.id).await;
+    }
     let _ = state.store.update_vm_state(&vm.id, VmState::Stopped, false).await;
     emit_event(&state, "vm_suspended", json!({ "vm_id": vm.id, "state": "stopped" }));
     (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "stopped" })))
@@ -550,6 +595,11 @@ async fn resume_vm(
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     };
+    if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
+        if let Err(e) = rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+        }
+    }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
     emit_event(&state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running" }));
     (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "running" })))
@@ -577,6 +627,9 @@ async fn delete_vm(
                 "hint": "Set header X-Confirm-Delete to the VM id or name"
             })),
         );
+    }
+    if let Some(ref rt) = state.runtime {
+        rt.stop_vm(&vm.id).await;
     }
     if let Some(ref vp) = vm.volume_path {
         let vol = VolumeHandle {
@@ -609,17 +662,69 @@ async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> 
     } else {
         None
     };
-    let stdout = format!("[queued] guest exec on {} (vol={:?}): {}", vm.id, vm.volume_path, cmd);
+    let (exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = state.runtime {
+        match rt.exec(&vm.id, cmd).await {
+            Ok(resp) => (resp.exit_code, resp.stdout, resp.stderr, resp.duration_ms as i64),
+            Err(e) => return Err((StatusCode::BAD_GATEWAY, json!({ "error": e.to_string() }))),
+        }
+    } else {
+        (
+            0,
+            format!("[queued] guest exec on {} (vol={:?}): {}", vm.id, vm.volume_path, cmd),
+            String::new(),
+            1,
+        )
+    };
     let log_id = state
         .store
-        .record_exec_log(&vm.id, cmd, 0, &stdout, "", 1)
+        .record_exec_log(&vm.id, cmd, exit_code, &stdout, &stderr, duration_ms)
         .await
         .unwrap_or(0);
-    emit_event(state, "vm_exec", json!({ "vm_id": vm.id, "log_id": log_id, "cmd": cmd }));
+    emit_event(state, "vm_exec", json!({ "vm_id": vm.id, "log_id": log_id, "exit_code": exit_code, "cmd": cmd }));
     Ok((
         StatusCode::OK,
-        json!({ "vmId": vm.id, "logId": log_id, "exitCode": 0, "stdout": stdout, "stderr": "" }),
+        json!({
+            "vmId": vm.id,
+            "logId": log_id,
+            "exitCode": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "durationMs": duration_ms
+        }),
     ))
+}
+
+#[derive(Deserialize)]
+struct InjectSecretRequest {
+    name: String,
+    value: String,
+}
+
+async fn inject_vm_secret(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<InjectSecretRequest>,
+) -> impl IntoResponse {
+    // Phase 1: secrets go straight to guest tmpfs `/run/secrets` over vsock.
+    // Never persisted to SQLite, never logged, never included in snapshots.
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let Some(ref rt) = state.runtime else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "vmId": vm.id, "name": req.name, "mode": "mock" })),
+        );
+    };
+    match rt.inject_secret(&vm.id, &req.name, &req.value).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "vmId": vm.id, "name": req.name, "stored": "tmpfs:/run/secrets" })),
+        ),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))),
+    }
 }
 
 async fn exec_vm(
@@ -846,6 +951,7 @@ mod tests {
         let app = build_router(AppState {
             store,
             storage,
+            runtime: None,
             policy,
             build_sem,
             auth_token: "test-secret".into(),

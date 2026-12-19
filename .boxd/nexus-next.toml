@@ -13,10 +13,8 @@ isolated_network_namespace = true
 [fingerprint]
 lockfiles = [
     "Cargo.lock",
-    "rust-toolchain.toml",
     "web/package-lock.json",
     "apps/nexus-management/package-lock.json",
-    "android/build.gradle",
 ]
 
 [cache]

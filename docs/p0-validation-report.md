@@ -58,8 +58,29 @@
   - `max = 1038 ms`
   - `avg = 981.4 ms`
 
-## 7. 上游依赖与代码状态
+## 7. Phase 1 端到端实测：`boxd-server` → `Firecracker v1.19.0` → `AF_VSOCK :5000` → `boxd-guest`（`Runtime-verified`）
 
-- **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`；smoke rootfs 使用清华源 `busybox-static` 本地制作（64M，`< 2s`）。
+- Guest 镜像：使用 [l1-build-guest-rootfs.sh](../scripts/l1-build-guest-rootfs.sh) 构建 `128M` 只读 `/var/lib/boxd/images/boxd-guest-rootfs.ext4`（含 `busybox-static`、`boxd-guest` 及其 6 个 glibc 运行库、`/sbin/boxd-init`）。
+- 实测捕获并修复 2 个真实边界问题：
+  1. Firecracker 在 Guest 尚未监听端口时会直接关闭 `CONNECT 5000` 返回 EOF；已在 [vsock.rs](../crates/boxd-foundation/src/vsock.rs) 拆分 `VsockError::Refused`（瞬态重试），不再误判为永久错误提前杀 VM。
+  2. `busybox` 拒绝 `/bin/bash -> busybox` 软链（`bash: applet not found`）；已在 [boxd-guest](../crates/boxd-guest/src/main.rs) 自动检测真实 `/bin/bash`，否则回退 `/bin/sh -c`。
+  3. 同时将 `boxd-guest` 的 vsock HTTP 读取改为按 `Content-Length` 完整帧读取，避免多包分片截断。
+- **全链路实测结果（`BOXD_RUNTIME_MODE=firecracker BOXD_STORAGE_BACKEND=btrfs`）**：
+  - `POST /v1/vms`（新建 1G ext4 `/data` + 拉起 Firecracker + `vsock /health` 就绪）：**`1053 ms`**。
+  - `POST /v1/vms/:id/exec`（经 `AF_VSOCK :5000`）：`exitCode=0`，**`4 ms`**，验证内核 `6.1.155+`、`tmpfs on /run/secrets (size=4096k,mode=700)`、`/dev/vdb on /data (ext4,noatime,commit=60)`，并写入 `/data/marker.txt`。
+  - `POST /v1/vms/:id/secrets`：写入 Guest `tmpfs /run/secrets/test_pat`，权限实测 **`600`**、长度 **`29B`**。
+  - `POST /v1/vms/:id/fork`（**真实 `with_fsfreeze` `FIFREEZE` → `btrfs reflink` 快照 → `FITHAW` → 冷启动 VM #2**）：**`1100 ms`**。
+  - **跨 VM 隔离验证**：VM #2 完整继承 `/data/marker.txt`（`hello-from-vm1`），且**不存在** VM #1 的 `/run/secrets/test_pat`（`SECRET_ISOLATED_OK`）。
+  - `DELETE` 双机后 `/v1/health` 返回 `active_microvms=0`。
+
+## 8. 真实 `medivhc/nexus-next` 配方校验
+
+- 已通过 SSH 浅拉取 `medivhc/nexus-next` 目录树核查 [nexus-next.toml](../.boxd/nexus-next.toml)：
+  - 确认存在：`Cargo.lock`、`web/package-lock.json`、`apps/nexus-management/package-lock.json`、`tools/build-clash-rs.sh`、`tools/check.py`、`tools/ci_plan.py`。
+  - **发现并修正 2 项漂移**：仓库 HEAD 不存在 `rust-toolchain.toml` 与 `android/build.gradle`，已从 [nexus-next.toml](../.boxd/nexus-next.toml) 移除，避免指纹计算漂移。
+
+## 9. 当前组件与代码状态
+
+- **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`。
 - **`nexus 0.6.11`**：已直连安装至 L1 `/usr/local/bin/nexus`（16 MB），待 join token。
-- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **9/9 PASSED**。
+- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **9/9 PASSED**，release 二进制已部署 L1。

@@ -64,11 +64,20 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn exec_cmd(Json(req): Json<ExecRequest>) -> (StatusCode, Json<ExecResponse>) {
     let start = Instant::now();
-    let mut cmd = Command::new("bash");
-    cmd.arg("-lc")
-        .arg(&req.cmd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = if Path::new("/bin/bash").is_file()
+        && std::fs::canonicalize("/bin/bash")
+            .map(|p| !p.ends_with("busybox"))
+            .unwrap_or(false)
+    {
+        let mut c = Command::new("/bin/bash");
+        c.arg("-lc").arg(&req.cmd);
+        c
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&req.cmd);
+        c
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(wd) = req.workdir {
         cmd.current_dir(wd);
     } else if Path::new("/data/workspace").is_dir() {
@@ -178,7 +187,7 @@ fn ioctl_fsfreeze(_mount_path: &str, _freeze: bool) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 async fn serve_vsock(port: u32, _app: Router) -> anyhow::Result<()> {
-    use std::io::{Error, Read, Write};
+    use std::io::{Error, Write};
     use std::os::fd::FromRawFd;
 
     tracing::info!("boxd-guest listening on vsock://any:{port}");
@@ -226,22 +235,12 @@ async fn serve_vsock(port: u32, _app: Router) -> anyhow::Result<()> {
             let rt_clone = rt.clone();
             std::thread::spawn(move || {
                 let mut stream = unsafe { std::fs::File::from_raw_fd(client_fd) };
-                let mut buf = vec![0u8; 64 * 1024];
-                let Ok(n) = stream.read(&mut buf) else { return };
-                if n == 0 {
+                let Some((method, path, body)) = read_http_request(&mut stream) else {
                     return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = raw.split("\r\n\r\n");
-                let head = lines.next().unwrap_or("");
-                let body = lines.next().unwrap_or("");
-                let first = head.lines().next().unwrap_or("");
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
+                };
 
                 let (code, payload) = rt_clone.block_on(async {
-                    match (method, path) {
+                    match (method.as_str(), path.as_str()) {
                         ("GET", "/health") => (200, serde_json::json!({"status": "ok", "agent": "boxd-guest"})),
                         ("POST", "/fsfreeze") => {
                             let (st, Json(v)) = fsfreeze().await;
@@ -251,14 +250,14 @@ async fn serve_vsock(port: u32, _app: Router) -> anyhow::Result<()> {
                             let (st, Json(v)) = fsthaw().await;
                             (st.as_u16(), v)
                         }
-                        ("POST", "/exec") => match serde_json::from_str::<ExecRequest>(body) {
+                        ("POST", "/exec") => match serde_json::from_str::<ExecRequest>(&body) {
                             Ok(req) => {
                                 let (st, Json(v)) = exec_cmd(Json(req)).await;
                                 (st.as_u16(), serde_json::to_value(v).unwrap_or_default())
                             }
                             Err(e) => (400, serde_json::json!({"error": e.to_string()})),
                         },
-                        ("POST", "/secrets") => match serde_json::from_str::<SecretRequest>(body) {
+                        ("POST", "/secrets") => match serde_json::from_str::<SecretRequest>(&body) {
                             Ok(req) => {
                                 let (st, Json(v)) = inject_secret(Json(req)).await;
                                 (st.as_u16(), v)
@@ -281,6 +280,58 @@ async fn serve_vsock(port: u32, _app: Router) -> anyhow::Result<()> {
     })
     .await?;
     Ok(())
+}
+
+/// Reads an HTTP/1.1 request completely across multiple `AF_VSOCK` recv chunks
+/// by honoring `Content-Length` after the `\r\n\r\n` header terminator.
+#[cfg(target_os = "linux")]
+fn read_http_request(stream: &mut std::fs::File) -> Option<(String, String, String)> {
+    use std::io::Read;
+
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        if let Some(end) = header_end {
+            if data.len() >= end + content_length {
+                break;
+            }
+        }
+        if data.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                let head = String::from_utf8_lossy(&data[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                header_end = Some(end);
+            }
+        }
+    }
+
+    let end = header_end?;
+    let head = String::from_utf8_lossy(&data[..end - 4]);
+    let first = head.lines().next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let body_end = (end + content_length).min(data.len());
+    let body = String::from_utf8_lossy(&data[end..body_end]).to_string();
+    Some((method, path, body))
 }
 
 #[cfg(not(target_os = "linux"))]

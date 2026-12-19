@@ -24,9 +24,10 @@ boxd/
 ├── scripts/
 │   ├── l0-setup-nftables.sh # L0 双栈防火墙（含代理白名单与 input 链防护）
 │   ├── l0-provision-l1.sh   # 创建 virbr-boxd 与 boxd-l1 Ubuntu 24.04 VM
-│   ├── l1-bootstrap.sh      # 在 L1 安装 Firecracker v1.19.0 / sccache v0.21.0 / MinIO / btrfs / zfs / nexus
+│   ├── l1-bootstrap.sh      # 在 L1 安装 Firecracker v1.19.0 / sccache v0.21.0 / rustfs / btrfs / zfs / nexus
+│   ├── l1-build-guest-rootfs.sh # 构建含 boxd-guest 与 /sbin/boxd-init 的 128M 只读 ext4
 │   ├── p0-task2-fc-smoke.sh # P0 任务 2：嵌套 KVM 20x 冷启动压测
-│   ├── p0-task3-sccache-test.sh # P0 任务 3：MinIO RO/RW 防投毒与 sccache 验证
+│   ├── p0-task3-rustfs-iam-test.py # P0 任务 3：rustfs 只读桶防投毒与 sccache 100% 命中
 │   └── p0-task4-cow-bench.sh    # P0 任务 4：btrfs reflink vs ZFS zvol 对比
 ├── .boxd/nexus-next.toml    # medivhc/nexus-next 参考配方
 ├── skills/boxd-onboarding/  # Phase 1 仓库探路 Onboarding Skill

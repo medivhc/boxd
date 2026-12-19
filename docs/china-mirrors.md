@@ -15,7 +15,8 @@
 | **Docker Hub 镜像（DaoCloud）** | `https://docker.m.daocloud.io/` | HTTP 401/v2 握手正常（0.04s），但对 `minio/minio` / `minio/mc` 返回 `denied` | 适合常规公开镜像 |
 | **S3 服务（`rustfs 1.1.0` 替代 MinIO）** | `docker.1ms.run/rustfs/rustfs:latest` | **810 MB 仅 50s 拉完（~10–15 MB/s）** | 提取 `/usr/bin/rustfs`（静态 musl 二进制）部署至 L1 `/usr/local/bin/rustfs` |
 | **Nexus v0.6.11 国内镜像** | `https://bewith.link/dl/nexus-0.6.11-linux-x86_64.tar.gz` | 官方提供（另有 `nexus-0.6.11-android.apk`） | L1/新设备快速下载 |
-| **Ubuntu 24.04 `debootstrap`（`dev-full.ext4`）** | `https://mirrors.tuna.tsinghua.edu.cn/ubuntu` | **1m 52s 完成基系统 + `clang`/`mold`/`lld`/`git`/`python3`（实占 1.3G）** | [l1-build-dev-full.sh](../scripts/l1-build-dev-full.sh) |
+| **Ubuntu 24.04 `debootstrap`（`dev-full.ext4`）** | `https://mirrors.tuna.tsinghua.edu.cn/ubuntu` | **1m 52s 完成基系统 + `clang`/`mold`/`lld`/`git`/`python3`（扩展 Node `v18.19.1` + `pnpm 12.30.1` + `sshd` + `wasm32` 后实占 `2.4G`）** | [l1-build-dev-full.sh](../scripts/l1-build-dev-full.sh) + [l1-extend-devfull.sh](../scripts/l1-extend-devfull.sh) |
+| **L2 DNS（避免 `127.0.0.53` 失效）** | `223.5.5.5` / `119.29.29.29`（阿里/腾讯公共 DNS） | **实测 L2 访问 `mirrors.ustc.edu.cn` `HTTP/2 200`（80+ crates 秒拉）** | chroot 脚本卸载前强制覆盖 `/etc/resolv.conf` |
 | **Smoke Rootfs 替代方案** | 清华源 `apt install busybox-static` + 本地 `mkfs.ext4 -d` | **< 2s 生成 64M rootfs** | 替代下载 314 MB `bionic.rootfs.ext4`（[p0-task2-fc-smoke.sh](../scripts/p0-task2-fc-smoke.sh)） |
 
 ## 二、已淘汰 / 不可用源（勿再尝试）

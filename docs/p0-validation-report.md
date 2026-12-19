@@ -157,8 +157,31 @@
   - 真实 Token 经 `curl --config -` stdin 注入，**永不进入 L2 内存或 `/proc/<pid>/cmdline`**。
   - 从 L2 内发起探测：`bad_cap` → **`401`**、`evil_host` → **`403`**、`http://` → **`400`**、`https://api.github.com/zen`（注入 dummy token）→ **`401`**（GitHub 真实响应）、`172.16.0.1:7420` → **`BLOCKED`**、删 VM 后能力令牌吊销 → **`401`**、残留 TAP → **`0`**。
 
-## 16. 当前组件与代码状态
+## 16. 全量三阶段收官实测（`Runtime-verified`）
+
+- **Phase 1.1 & 1.2（扩展工具链 + 动态 `boxd-ssh`）**：
+  - `dev-full-v1.ext4`（`2.4G` 实占）已装 `OpenSSH_9.6p1`（仅公钥）、`Node v18.19.1`（Ubuntu 24.04 apt 默认版本）、`pnpm 12.30.1`、`wasm32-unknown-unknown`；修复 chroot 脚本退出前覆盖 L1 `127.0.0.53` 为阿里 DNS `223.5.5.5`/`119.29.29.29`。
+  - Nexus 已发布 **`boxd-l1/boxd-ssh`**（`127.0.0.1:2222`, `tcp`）；L0 经 `ProxyJump` 实测 `ssh -p 2222 root@127.0.0.1` 登录成功，`scp` 二进制传输实测 **`28.9–37.4 MB/s`**。
+- **Phase 1.3（真实 `medivhc/nexus-next` `sccache` 跨机命中率）**：
+  - 测试目标：`nexus-core-proto` + `nexus-net-core` + `nexus-term-proto` + `nexus-wire`（`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 -j 2`，`mirrors.ustc.edu.cn` sparse 索引，`rustfs:9000/boxd-sccache/medivhc-nexus-next/`）。
+  - **Warmup L2（RW `sccache`）**：**`62,098 ms`**（下载 80+ crates + 编译，写入 `87` 对象，均值写入 **`0.028 s`**，`0` 错误）。
+  - **独立无凭据 RO L2（`NO_CREDENTIALS=true` + `READ_ONLY`，冷 `target/`）**：**`26,661 ms`**（**2.33× 加速**），**`Cache hits = 87 / 87`（`100.00%`）**，`83` Rust + `4` Assembler，`Cache misses = 0`，`Cache errors = 0`，均值读取 **`0.003 s`**。
+- **Phase 2.1 / 2.2 / 2.3 / 2.4（`--api-sock` + `zstd` 内存快照 + TAP 池 + 路径白名单）**：
+  - 修复 `fc_api.rs` 按 `Content-Length` 读取 Firecracker `micro_http` 响应；实测 `POST /pause` → `/v1/stats` (`paused: 1`) → `POST /unpause` 通过。
+  - **同 VM `zstd -1 -T2` 压缩内存快照 `Paused` 与热恢复**（ADR-003，严禁跨 VM 克隆）：`512 MiB` VM 休眠耗时 **`541 ms`**（压至 **`17 MiB`**，~30×）；热恢复 **`212 ms`**（对比冷启 `1053 ms` 约 **5× 加速**），`tmpfs /tmp/ram_marker` 返回 **`MEM_SURVIVED_ZSTD_OK`**。
+  - **4-TAP 预创建池**（`bxpool0..3`）：启动即 `4/4` 就绪；**默认稀疏卷**提升至 **`4 GiB`**（`BOXD_VOLUME_SIZE_GIB` 可配）。
+  - **路径前缀白名单 `allowed_path_prefixes`**：L2 实测 `/repos/other/repo`→**`403`**、`/../other`→**`403`**、`/repos/medivhc/nexus-next`→**`401`**（GitHub 真实响应）。
+- **Phase 3.1 / 3.2 / 3.3（分片上传 + `/ui` 升级 + 3-Agent 并发 MCP 压测）**：
+  - 分片上传 `PUT /v1/vms/:id/files/chunk` + `POST /commit`（流式落盘 + SHA-256）：实测 2 片拼接 SHA-256 完全一致。
+  - `/ui` 已接入 `/v1/stats`（TAP 池、内存快照、运行/暂停/停止计数）、项目配方预热面板与右侧 Exec/日志抽屉。
+  - **3-Agent 并发 MCP 压测**：3 线程并发 `sandbox_acquire` + `sandbox_exec(is_build=true)`（压过 `BuildSemaphore(2)`）+ Agent 1 `sandbox_fork`（峰值 4 台 L2），总耗时 **`4,768 ms`**，3 次 `PUT` 投毒探测全部 **`403`**，销毁后 `active_microvms=0`、`build_slots=2/2`、`tap_pool=4/4`、残留 TAP `0`。
+- **已知小项 / 待用户确认**：
+  - **Phase 1.4（用户侧操作）**：需在管理设备 `anchor` 上对节点 `boxd-l1`（`a7c0c745`）配置单向受限 Nexus ACL（允许入站访问 `boxd-api`/`boxd-ssh`，禁止 `boxd-l1` 主动访问其他设备/`exec`）。
+  - `dev-full-v1.ext4` 当前为 Ubuntu 24.04 apt 默认 `Node v18.19.1`（若业务强需 Node 22，可后续按需升级）。
+  - `POST /v1/vms` 对已删除的同名 VM 当前会因 SQLite `name UNIQUE` 返回 `500`（可后续改为软删释放或返回 `409 Conflict`）。
+
+## 17. 当前组件与代码状态
 
 - **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，含 `CONFIG_IP_PNP`）。
-- **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`（开放 `9000` + `7421`，封死 `7420` + `22`）、`rustfs.service`、`boxd-server.service`（`7420` 回环 + `7421` L2 网桥 `cred-proxy`）均 `active`/`enabled`。
-- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。
+- **L1 常驻服务**：`nexus.service`（user，发布 `boxd-api` + `boxd-ssh`）、`boxd-l2-net.service`（开放 `9000` + `7421`，封死 `7420` + `22`）、`rustfs.service`、`boxd-server.service`（`7420` 回环 + `7421` `cred-proxy` + `2222` `boxd-ssh` 动态转发 + 4-TAP 池 + `zstd` 内存快照）均 `active`/`enabled`。
+- **`boxd` Rust Workspace**：6 个 crate 全部编译通过，单元 + 集成测试 **12/12 PASSED**，release 二进制已部署 L1。

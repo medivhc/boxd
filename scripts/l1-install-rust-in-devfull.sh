@@ -54,6 +54,12 @@ if ! sudo grep -q "boxd-rust.sh" "$MNT/sbin/boxd-init"; then
   sudo sed -i '/boxd-sccache.sh/a [ -f /etc/profile.d/boxd-rust.sh ] && . /etc/profile.d/boxd-rust.sh' "$MNT/sbin/boxd-init"
 fi
 
+# Restore public China DNS for L2 MicroVMs (avoid leaving L1 systemd-resolved 127.0.0.53 stub).
+sudo tee "$MNT/etc/resolv.conf" >/dev/null <<'EOF'
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+EOF
+
 sudo umount "$MNT/proc" "$MNT/sys" "$MNT/dev" "$MNT"
 du -sh "$IMG"
 echo "RUST_IN_DEVFULL_READY: $IMG"

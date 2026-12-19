@@ -115,14 +115,29 @@ fn emit_event(state: &AppState, kind: &str, data: Value) {
     }));
 }
 
+const MAX_MEM_SNAPSHOT_BYTES: u64 = 15 * 1024 * 1024 * 1024; // 15 GiB hard cap (ADR-003)
+
+fn configured_volume_size_gib() -> u32 {
+    std::env::var("BOXD_VOLUME_SIZE_GIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1 && n <= 64)
+        .unwrap_or(4)
+}
+
 async fn stats(State(state): State<AppState>) -> Json<Value> {
     let vms = state.store.list_vms().await.unwrap_or_default();
     let running = vms.iter().filter(|v| v.state == VmState::Running).count();
     let paused = vms.iter().filter(|v| v.state == VmState::Paused).count();
     let stopped = vms.iter().filter(|v| v.state == VmState::Stopped).count();
-    let active_microvms = match state.runtime {
-        Some(ref rt) => rt.active_count().await,
-        None => 0,
+    let (active_microvms, tap_avail, tap_cap, mem_snap_bytes) = match state.runtime {
+        Some(ref rt) => (
+            rt.active_count().await,
+            rt.tap_pool_available().await,
+            rt.tap_pool_capacity(),
+            rt.mem_snapshot_total_bytes().await,
+        ),
+        None => (0, 0, 0, 0),
     };
     let projects = state.store.list_projects().await.unwrap_or_default().len();
     Json(json!({
@@ -131,6 +146,10 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "projects": projects,
         "build_slots_available": state.build_sem.available(),
         "build_slots_capacity": state.build_sem.capacity(),
+        "tap_pool_available": tap_avail,
+        "tap_pool_capacity": tap_cap,
+        "mem_snapshot_bytes": mem_snap_bytes,
+        "max_mem_snapshot_bytes": MAX_MEM_SNAPSHOT_BYTES,
         "storage_backend": format!("{:?}", state.storage.kind()),
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "max_paused_vms": state.policy.max_paused_vms,
@@ -404,7 +423,10 @@ async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, 
         let outcome: Result<Value, String> = async {
             let vol = bg_state
                 .storage
-                .create_base_volume(&format!("warmup-{bg_proj}-{}", &Uuid::new_v4().simple().to_string()[..6]), 1)
+                .create_base_volume(
+                    &format!("warmup-{bg_proj}-{}", &Uuid::new_v4().simple().to_string()[..6]),
+                    configured_volume_size_gib(),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             let mut steps_done = Vec::new();
@@ -616,7 +638,7 @@ async fn provision_vm_record(
         }
         _ => state
             .storage
-            .create_base_volume(&vm_id, 1)
+            .create_base_volume(&vm_id, configured_volume_size_gib())
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
     };
@@ -914,12 +936,49 @@ async fn suspend_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Valu
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    let mut final_state = VmState::Stopped;
+    let mut snap_bytes: Option<u64> = None;
+    let mut mode = "stopped_disk_preserved";
     if let Some(ref rt) = state.runtime {
-        rt.stop_vm(&vm.id).await;
+        let paused_count = state
+            .store
+            .list_vms()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|v| v.state == VmState::Paused)
+            .count();
+        let used_bytes = rt.mem_snapshot_total_bytes().await;
+        if paused_count < state.policy.max_paused_vms && used_bytes < MAX_MEM_SNAPSHOT_BYTES {
+            match rt.snapshot_and_stop(&vm.id).await {
+                Ok(bytes) => {
+                    final_state = VmState::Paused;
+                    snap_bytes = Some(bytes);
+                    mode = "paused_memory_snapshot";
+                }
+                Err(e) => {
+                    tracing::warn!(vm_id = %vm.id, error = %e, "memory snapshot failed; downgrading to stopped");
+                    rt.stop_vm(&vm.id).await;
+                }
+            }
+        } else {
+            rt.stop_vm(&vm.id).await;
+        }
     }
-    let _ = state.store.update_vm_state(&vm.id, VmState::Stopped, false).await;
-    emit_event(state, "vm_suspended", json!({ "vm_id": vm.id, "state": "stopped" }));
-    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "stopped" })))
+    let state_str = match final_state {
+        VmState::Paused => "paused",
+        _ => "stopped",
+    };
+    let _ = state.store.update_vm_state(&vm.id, final_state, false).await;
+    emit_event(
+        state,
+        "vm_suspended",
+        json!({ "vm_id": vm.id, "state": state_str, "mode": mode, "snapshot_bytes": snap_bytes }),
+    );
+    Ok((
+        StatusCode::OK,
+        json!({ "vmId": vm.id, "state": state_str, "mode": mode, "snapshotBytes": snap_bytes }),
+    ))
 }
 
 async fn suspend_vm(
@@ -937,14 +996,30 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
-    if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
-        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    let mut mode = "cold_boot";
+    if let Some(ref rt) = state.runtime {
+        if rt.mem_snapshot_exists(&vm.id).await {
+            match rt.restore_from_memory_snapshot(&vm.id).await {
+                Ok(_) => mode = "memory_snapshot_restore",
+                Err(e) => {
+                    tracing::warn!(vm_id = %vm.id, error = %e, "memory snapshot restore failed; falling back to cold boot");
+                    rt.delete_memory_snapshot(&vm.id).await;
+                    if let Some(ref vp) = vm.volume_path {
+                        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
+                            .await
+                            .map_err(|e2| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e2.to_string() })))?;
+                    }
+                }
+            }
+        } else if let Some(ref vp) = vm.volume_path {
+            rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+        }
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
-    emit_event(state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running" }));
-    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "running" })))
+    emit_event(state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running", "mode": mode }));
+    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "running", "mode": mode })))
 }
 
 async fn resume_vm(
@@ -973,6 +1048,7 @@ async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(St
     }
     if let Some(ref rt) = state.runtime {
         rt.stop_vm(&vm.id).await;
+        rt.delete_memory_snapshot(&vm.id).await;
     }
     state.cred_proxy.revoke_for_vm(&vm.id).await;
     if let Some(ref vp) = vm.volume_path {
@@ -1448,12 +1524,13 @@ async fn ui_page() -> Html<&'static str> {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>boxd 控制台</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 1024px; margin: 20px auto; padding: 0 16px; background: #0d1117; color: #e6edf3; }
-    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-    .bar { display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 16px; background: #161b22; border-radius: 10px; border: 1px solid #30363d; margin-bottom: 16px; font-size: 14px; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 1120px; margin: 20px auto; padding: 0 16px; background: #0d1117; color: #e6edf3; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .bar { display: flex; flex-wrap: wrap; gap: 16px; padding: 12px 16px; background: #161b22; border-radius: 10px; border: 1px solid #30363d; margin-bottom: 14px; font-size: 13px; }
     .card { padding: 14px 16px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; margin-bottom: 12px; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; background: #21262d; border: 1px solid #30363d; }
     .running { background: #12261e; border-color: #238636; color: #3fb950; }
+    .paused { background: #2b2111; border-color: #9e6a03; color: #d29922; }
     .stopped { background: #2d1b1b; border-color: #f85149; color: #ff7b72; }
     input, button { border-radius: 6px; padding: 6px 10px; font-size: 13px; }
     input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; }
@@ -1462,26 +1539,40 @@ async fn ui_page() -> Html<&'static str> {
     button.danger { background: #da3633; border-color: #f85149; color: #fff; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 8px; border-bottom: 1px solid #21262d; }
-    pre { background: #0d1117; border: 1px solid #21262d; padding: 10px; border-radius: 8px; overflow: auto; max-height: 240px; font-size: 12px; }
+    pre { background: #0d1117; border: 1px solid #21262d; padding: 10px; border-radius: 8px; overflow: auto; max-height: 260px; font-size: 12px; margin: 6px 0 0 0; }
     .muted { color: #8b949e; font-size: 12px; }
+    .drawer { position: fixed; right: 0; top: 0; bottom: 0; width: 460px; max-width: 96vw; background: #161b22; border-left: 1px solid #30363d; padding: 16px; overflow-y: auto; display: none; z-index: 10; }
+    .drawer.open { display: block; }
   </style>
 </head>
 <body>
   <h2>boxd 私有沙箱控制台</h2>
   <div class="bar">
-    <span>状态: <strong id="status">...</strong></span>
     <span>运行时: <strong id="runtime">-</strong></span>
-    <span>活跃 MicroVM: <strong id="active">0</strong></span>
-    <span>存储: <strong id="storage">-</strong></span>
+    <span>VM: <strong id="vmcounts">0/0/0</strong> <span class="muted">(运/暂/停)</span></span>
+    <span>活跃进程: <strong id="active">0</strong></span>
+    <span>TAP 池: <strong id="tappool">-</strong></span>
+    <span>内存快照: <strong id="memsnap">0 MiB</strong></span>
     <span>编译槽位: <strong id="slots">-</strong></span>
+    <span>存储: <strong id="storage">-</strong></span>
   </div>
   <div class="card row">
-    <input id="token" type="password" placeholder="BOXD_API_TOKEN" style="width:260px" />
+    <input id="token" type="password" placeholder="BOXD_API_TOKEN" style="width:240px" />
     <button class="primary" onclick="refreshAll()">连接并刷新</button>
-    <input id="proj" placeholder="project_id" value="nexus-next" style="width:130px" />
+    <input id="proj" placeholder="project_id" value="medivhc-nexus-next" style="width:155px" />
     <input id="vmname" placeholder="可选名称" style="width:120px" />
     <button class="primary" onclick="createVm()">+ 新建沙箱</button>
     <span id="conn" class="muted">未连接 SSE</span>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h4 style="margin:0">项目配方与预热</h4>
+      <button onclick="loadProjects()">刷新项目</button>
+    </div>
+    <table>
+      <thead><tr><th>项目 ID</th><th>仓库</th><th>最近指纹</th><th>操作</th></tr></thead>
+      <tbody id="projects"><tr><td colspan="4" class="muted">连接后加载项目列表</td></tr></tbody>
+    </table>
   </div>
   <div class="card">
     <h4 style="margin:0 0 8px 0">沙箱列表</h4>
@@ -1491,26 +1582,79 @@ async fn ui_page() -> Html<&'static str> {
     </table>
   </div>
   <div class="card">
-    <h4 style="margin:0 0 8px 0">实时事件流 / 日志输出</h4>
+    <h4 style="margin:0 0 8px 0">实时事件流 / 输出</h4>
     <pre id="out">等待连接...</pre>
+  </div>
+  <div id="drawer" class="drawer">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <strong id="drawer-title">沙箱 Exec 与日志</strong>
+      <button onclick="closeDrawer()">关闭</button>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <input id="exec-cmd" placeholder="输入命令，例如 uname -a" style="flex:1" />
+      <button class="primary" onclick="runExec()">执行</button>
+    </div>
+    <div class="muted">命令输出</div>
+    <pre id="exec-out">-</pre>
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <span class="muted">最近 Exec 日志</span>
+      <button onclick="refreshDrawerLogs()">刷新日志</button>
+    </div>
+    <pre id="drawer-logs">-</pre>
   </div>
   <script>
     const out = document.getElementById('out');
     let es = null;
+    let currentVmId = null;
     function hdr() {
       const tok = document.getElementById('token').value.trim();
       return { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' };
     }
-    async function loadHealth() {
-      const d = await (await fetch('/v1/health')).json();
-      document.getElementById('status').textContent = d.status;
+    async function loadStats() {
+      const d = await (await fetch('/v1/stats')).json();
       document.getElementById('runtime').textContent = d.runtime_mode || '-';
+      document.getElementById('vmcounts').textContent = `${d.vms.running}/${d.vms.paused}/${d.vms.stopped}`;
       document.getElementById('active').textContent = d.active_microvms ?? 0;
-      document.getElementById('storage').textContent = d.storage_backend;
+      document.getElementById('tappool').textContent = `${d.tap_pool_available ?? 0}/${d.tap_pool_capacity ?? 0}`;
+      const mb = ((d.mem_snapshot_bytes ?? 0) / 1048576).toFixed(1);
+      const maxGb = ((d.max_mem_snapshot_bytes ?? 0) / 1073741824).toFixed(0);
+      document.getElementById('memsnap').textContent = `${mb} MiB / ${maxGb} GiB`;
       document.getElementById('slots').textContent = `${d.build_slots_available}/${d.build_slots_capacity}`;
+      document.getElementById('storage').textContent = d.storage_backend;
+    }
+    async function loadProjects() {
+      const res = await fetch('/v1/projects', { headers: hdr() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const tbody = document.getElementById('projects');
+      if (!data.projects || !data.projects.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">暂无项目配方</td></tr>';
+        return;
+      }
+      tbody.innerHTML = data.projects.map(p => `<tr>
+        <td><strong>${p.id}</strong></td>
+        <td class="muted">${p.repo_url}</td>
+        <td class="muted">${p.last_fingerprint || '-'}</td>
+        <td class="row">
+          <button onclick="warmupProj('${p.id}')">触发预热</button>
+          <button onclick="document.getElementById('proj').value='${p.id}'">填入新建</button>
+        </td>
+      </tr>`).join('');
+    }
+    async function warmupProj(id) {
+      const r = await fetch(`/v1/projects/${id}/warmup`, { method: 'POST', headers: hdr(), body: '{}' });
+      const d = await r.json();
+      out.textContent = JSON.stringify(d, null, 2);
+      if (d.operationId) {
+        const poll = setInterval(async () => {
+          const op = await (await fetch(`/v1/operations/${d.operationId}`, { headers: hdr() })).json();
+          out.textContent = JSON.stringify(op, null, 2);
+          if (op.status === 'succeeded' || op.status === 'failed') clearInterval(poll);
+        }, 2000);
+      }
     }
     async function refreshAll() {
-      await loadHealth();
+      await loadStats();
       const res = await fetch('/v1/vms', { headers: hdr() });
       if (!res.ok) { out.textContent = `鉴权失败: HTTP ${res.status}`; return; }
       const data = await res.json();
@@ -1530,12 +1674,13 @@ async fn ui_page() -> Html<&'static str> {
               <button onclick="vmAction('${v.id}','suspend')">休眠</button>
               <button onclick="vmAction('${v.id}','resume')">唤醒</button>
               <button onclick="vmAction('${v.id}','restore')">回滚</button>
-              <button onclick="showLogs('${v.id}')">日志</button>
+              <button onclick="openDrawer('${v.id}','${v.name}')">Exec/日志</button>
               <button class="danger" onclick="delVm('${v.id}','${v.name}')">销毁</button>
             </td>
           </tr>`;
         }).join('');
       }
+      await loadProjects();
       connectSse();
     }
     async function createVm() {
@@ -1551,9 +1696,30 @@ async fn ui_page() -> Html<&'static str> {
       out.textContent = JSON.stringify(await r.json(), null, 2);
       await refreshAll();
     }
-    async function showLogs(id) {
-      const r = await fetch(`/v1/vms/${id}/logs?limit=20`, { headers: hdr() });
-      out.textContent = JSON.stringify(await r.json(), null, 2);
+    function openDrawer(id, name) {
+      currentVmId = id;
+      document.getElementById('drawer-title').textContent = `${name} (${id})`;
+      document.getElementById('drawer').classList.add('open');
+      refreshDrawerLogs();
+    }
+    function closeDrawer() {
+      document.getElementById('drawer').classList.remove('open');
+      currentVmId = null;
+    }
+    async function runExec() {
+      if (!currentVmId) return;
+      const cmd = document.getElementById('exec-cmd').value.trim();
+      if (!cmd) return;
+      document.getElementById('exec-out').textContent = '执行中...';
+      const r = await fetch(`/v1/vms/${currentVmId}/exec`, { method: 'POST', headers: hdr(), body: JSON.stringify({ cmd }) });
+      const d = await r.json();
+      document.getElementById('exec-out').textContent = JSON.stringify(d, null, 2);
+      await refreshDrawerLogs();
+    }
+    async function refreshDrawerLogs() {
+      if (!currentVmId) return;
+      const r = await fetch(`/v1/vms/${currentVmId}/logs?limit=20`, { headers: hdr() });
+      document.getElementById('drawer-logs').textContent = JSON.stringify(await r.json(), null, 2);
     }
     async function delVm(id, name) {
       if (!confirm(`确认销毁沙箱 ${name} (${id})？`)) return;
@@ -1577,13 +1743,13 @@ async fn ui_page() -> Html<&'static str> {
           const chunk = dec.decode(value);
           if (chunk.includes('data:')) {
             out.textContent = chunk + '\n' + out.textContent.slice(0, 4000);
-            loadHealth();
+            loadStats();
           }
         }
       });
       es = true;
     }
-    loadHealth();
+    loadStats();
   </script>
 </body>
 </html>"#,

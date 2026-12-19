@@ -70,7 +70,17 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(v) = std::env::var("BOXD_L2_GW_IP") {
                 paths.l2_gateway_ip = v;
             }
-            Some(FirecrackerManager::new(paths))
+            if let Ok(v) = std::env::var("BOXD_TAP_POOL_SIZE") {
+                if let Ok(n) = v.parse::<usize>() {
+                    paths.tap_pool_size = n;
+                }
+            }
+            if let Ok(v) = std::env::var("BOXD_MEM_SNAP_DIR") {
+                paths.mem_snapshot_dir = PathBuf::from(v);
+            }
+            let mgr = FirecrackerManager::new(paths);
+            mgr.warm_tap_pool().await;
+            Some(mgr)
         }
         "mock" => None,
         other => anyhow::bail!("unsupported BOXD_RUNTIME_MODE: {other}"),
@@ -93,34 +103,77 @@ async fn main() -> anyhow::Result<()> {
             let Ok(vms) = reaper_store.list_vms().await else {
                 continue;
             };
+            let mut paused_count = vms
+                .iter()
+                .filter(|v| v.state == boxd_domain::vm::VmState::Paused)
+                .count();
             for vm in vms {
-                if vm.state != boxd_domain::vm::VmState::Running {
-                    continue;
+                match vm.state {
+                    boxd_domain::vm::VmState::Running => {
+                        // Respect 5-minute LRU minimum residency cooldown (D5).
+                        if !reaper_policy.can_evict_lru(vm.last_started_at, now) {
+                            continue;
+                        }
+                        let idle_secs = now.signed_duration_since(vm.last_active_at).num_seconds();
+                        if idle_secs < reaper_policy.idle_pause_secs {
+                            continue;
+                        }
+                        // Respect active activity leases.
+                        if reaper_store.has_active_lease(&vm.id, now).await.unwrap_or(false) {
+                            continue;
+                        }
+                        let mut next_state = boxd_domain::vm::VmState::Stopped;
+                        if let Some(ref rt) = reaper_rt {
+                            let snap_used = rt.mem_snapshot_total_bytes().await;
+                            if paused_count < reaper_policy.max_paused_vms
+                                && snap_used < 15 * 1024 * 1024 * 1024
+                            {
+                                match rt.snapshot_and_stop(&vm.id).await {
+                                    Ok(_) => {
+                                        next_state = boxd_domain::vm::VmState::Paused;
+                                        paused_count += 1;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(vm_id = %vm.id, error = %e, "reaper snapshot failed; stopping");
+                                        rt.stop_vm(&vm.id).await;
+                                    }
+                                }
+                            } else {
+                                rt.stop_vm(&vm.id).await;
+                            }
+                        }
+                        let _ = reaper_store.update_vm_state(&vm.id, next_state, false).await;
+                        let kind = if next_state == boxd_domain::vm::VmState::Paused {
+                            "vm_idle_paused"
+                        } else {
+                            "vm_idle_stopped"
+                        };
+                        tracing::info!(vm_id = %vm.id, idle_secs, kind, "idle reaper transitioned VM");
+                        let _ = reaper_events.send(serde_json::json!({
+                            "kind": kind,
+                            "ts": now.to_rfc3339(),
+                            "data": { "vm_id": vm.id, "idle_secs": idle_secs }
+                        }));
+                    }
+                    boxd_domain::vm::VmState::Paused => {
+                        if reaper_policy.should_downgrade_paused(vm.last_active_at, now) {
+                            if let Some(ref rt) = reaper_rt {
+                                rt.delete_memory_snapshot(&vm.id).await;
+                            }
+                            let _ = reaper_store
+                                .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
+                                .await;
+                            paused_count = paused_count.saturating_sub(1);
+                            tracing::info!(vm_id = %vm.id, "idle reaper downgraded Paused -> Stopped (disk preserved)");
+                            let _ = reaper_events.send(serde_json::json!({
+                                "kind": "vm_paused_downgraded",
+                                "ts": now.to_rfc3339(),
+                                "data": { "vm_id": vm.id }
+                            }));
+                        }
+                    }
+                    _ => {}
                 }
-                // Respect 5-minute LRU minimum residency cooldown (D5).
-                if !reaper_policy.can_evict_lru(vm.last_started_at, now) {
-                    continue;
-                }
-                let idle_secs = now.signed_duration_since(vm.last_active_at).num_seconds();
-                if idle_secs < reaper_policy.idle_pause_secs {
-                    continue;
-                }
-                // Respect active activity leases.
-                if reaper_store.has_active_lease(&vm.id, now).await.unwrap_or(false) {
-                    continue;
-                }
-                if let Some(ref rt) = reaper_rt {
-                    rt.stop_vm(&vm.id).await;
-                }
-                let _ = reaper_store
-                    .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
-                    .await;
-                tracing::info!(vm_id = %vm.id, idle_secs, "idle reaper stopped VM (disk preserved)");
-                let _ = reaper_events.send(serde_json::json!({
-                    "kind": "vm_idle_stopped",
-                    "ts": now.to_rfc3339(),
-                    "data": { "vm_id": vm.id, "idle_secs": idle_secs }
-                }));
             }
         }
     });
@@ -159,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let cleanup_rt = runtime.clone();
     let app = build_router(AppState {
         store,
         storage,
@@ -175,6 +229,9 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    if let Some(rt) = cleanup_rt {
+        rt.cleanup_tap_pool().await;
+    }
     Ok(())
 }
 

@@ -17,6 +17,7 @@ use crate::vsock::VsockError;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DEFAULT_TAP_POOL_SIZE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct FirecrackerPaths {
@@ -28,6 +29,10 @@ pub struct FirecrackerPaths {
     /// `tap` device attached to this bridge and a deterministic `172.16.0.x/24` IPv4 address.
     pub l2_bridge: Option<String>,
     pub l2_gateway_ip: String,
+    /// Pre-warmed idle `tap` interfaces kept attached to `l2_bridge` for fast claim.
+    pub tap_pool_size: usize,
+    /// Directory storing **same-VM-only** compressed Firecracker memory snapshots (`0700`).
+    pub mem_snapshot_dir: PathBuf,
 }
 
 impl Default for FirecrackerPaths {
@@ -39,6 +44,8 @@ impl Default for FirecrackerPaths {
             runtime_dir: PathBuf::from("/run/boxd/vms"),
             l2_bridge: None,
             l2_gateway_ip: "172.16.0.1".to_string(),
+            tap_pool_size: DEFAULT_TAP_POOL_SIZE,
+            mem_snapshot_dir: PathBuf::from("/var/lib/boxd/storage/mem-snapshots"),
         }
     }
 }
@@ -69,6 +76,23 @@ impl RunningVm {
         }
         let _ = tokio::fs::remove_dir_all(&self.vm_dir).await;
     }
+
+    pub async fn stop_keep_tap(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        let _ = tokio::fs::remove_dir_all(&self.vm_dir).await;
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MemSnapshotMeta {
+    vm_id: String,
+    guest_cid: u32,
+    net_slot: Option<u8>,
+    tap_name: Option<String>,
+    guest_ip: Option<String>,
+    vm_dir: PathBuf,
+    created_at_unix: i64,
 }
 
 async fn setup_tap(bridge: &str, tap_name: &str) -> Result<()> {
@@ -107,6 +131,8 @@ pub struct FirecrackerManager {
     vms: Arc<Mutex<HashMap<String, RunningVm>>>,
     next_cid: Arc<Mutex<u32>>,
     used_slots: Arc<Mutex<HashSet<u8>>>,
+    tap_pool: Arc<Mutex<Vec<String>>>,
+    next_pool_idx: Arc<Mutex<u32>>,
 }
 
 impl FirecrackerManager {
@@ -116,7 +142,78 @@ impl FirecrackerManager {
             vms: Arc::new(Mutex::new(HashMap::new())),
             next_cid: Arc::new(Mutex::new(1001)),
             used_slots: Arc::new(Mutex::new(HashSet::new())),
+            tap_pool: Arc::new(Mutex::new(Vec::new())),
+            next_pool_idx: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// Pre-creates up to `paths.tap_pool_size` idle `tap` interfaces attached to `l2_bridge`.
+    pub async fn warm_tap_pool(&self) {
+        let Some(ref bridge) = self.paths.l2_bridge else {
+            return;
+        };
+        let target = self.paths.tap_pool_size;
+        loop {
+            let cur = self.tap_pool.lock().await.len();
+            if cur >= target {
+                break;
+            }
+            let idx = {
+                let mut g = self.next_pool_idx.lock().await;
+                let v = *g;
+                *g = g.wrapping_add(1);
+                v
+            };
+            let tap = format!("bxpool{idx}");
+            if let Err(e) = setup_tap(bridge, &tap).await {
+                tracing::warn!(%tap, error = %e, "failed to pre-warm tap interface");
+                break;
+            }
+            self.tap_pool.lock().await.push(tap);
+        }
+    }
+
+    async fn acquire_tap(&self, bridge: &str, vm_id: &str) -> Result<String> {
+        if let Some(tap) = self.tap_pool.lock().await.pop() {
+            // Replenish asynchronously when idle pool drops below target.
+            let mgr = self.clone();
+            tokio::spawn(async move {
+                mgr.warm_tap_pool().await;
+            });
+            return Ok(tap);
+        }
+        let tap = tap_name_for_vm(vm_id)?;
+        setup_tap(bridge, &tap).await?;
+        Ok(tap)
+    }
+
+    async fn release_tap(&self, tap: &str) {
+        if self.paths.l2_bridge.is_some() {
+            let mut pool = self.tap_pool.lock().await;
+            if pool.len() < self.paths.tap_pool_size && tap.starts_with("bxpool") {
+                pool.push(tap.to_string());
+                return;
+            }
+        }
+        let _ = cleanup_tap(tap).await;
+    }
+
+    pub async fn cleanup_tap_pool(&self) {
+        let taps: Vec<String> = {
+            let mut pool = self.tap_pool.lock().await;
+            pool.drain(..).collect()
+        };
+        for tap in taps {
+            let _ = cleanup_tap(&tap).await;
+        }
+    }
+
+    pub async fn tap_pool_available(&self) -> usize {
+        self.tap_pool.lock().await.len()
+    }
+
+    pub fn tap_pool_capacity(&self) -> usize {
+        self.paths.tap_pool_size
     }
 
     async fn alloc_slot(&self) -> Result<u8> {
@@ -160,13 +257,15 @@ impl FirecrackerManager {
 
         let (net_slot, tap_iface, guest_ip) = if let Some(ref bridge) = self.paths.l2_bridge {
             let slot = self.alloc_slot().await?;
-            let tap = tap_name_for_vm(vm_id)?;
+            let tap = match self.acquire_tap(bridge, vm_id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    self.free_slot(Some(slot)).await;
+                    return Err(e);
+                }
+            };
             let mac = guest_mac_for_slot(slot)?;
             let ip = guest_ip_for_slot(slot)?;
-            if let Err(e) = setup_tap(bridge, &tap).await {
-                self.free_slot(Some(slot)).await;
-                return Err(e);
-            }
             (
                 Some(slot),
                 Some(NetworkInterface {
@@ -359,9 +458,229 @@ impl FirecrackerManager {
         };
         if let Some(mut vm) = maybe_vm {
             let slot = vm.net_slot;
+            let tap = vm.tap_name.clone();
+            vm.stop_keep_tap().await;
+            if let Some(ref t) = tap {
+                self.release_tap(t).await;
+            }
+            self.free_slot(slot).await;
+        }
+    }
+
+    pub fn mem_snapshot_path(&self, vm_id: &str) -> PathBuf {
+        self.paths.mem_snapshot_dir.join(vm_id)
+    }
+
+    pub async fn mem_snapshot_exists(&self, vm_id: &str) -> bool {
+        let dir = self.mem_snapshot_path(vm_id);
+        dir.join("meta.json").exists() && dir.join("vmstate").exists() && dir.join("mem.bin.zst").exists()
+    }
+
+    pub async fn mem_snapshot_total_bytes(&self) -> u64 {
+        let root = &self.paths.mem_snapshot_dir;
+        let mut total = 0u64;
+        let Ok(mut rd) = tokio::fs::read_dir(root).await else {
+            return 0;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if let Ok(mut sub) = tokio::fs::read_dir(entry.path()).await {
+                while let Ok(Some(f)) = sub.next_entry().await {
+                    if let Ok(m) = f.metadata().await {
+                        total = total.saturating_add(m.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub async fn delete_memory_snapshot(&self, vm_id: &str) {
+        let _ = tokio::fs::remove_dir_all(self.mem_snapshot_path(vm_id)).await;
+    }
+
+    /// **Same-VM-only** memory snapshot (`Paused` tier per ADR-003):
+    /// pauses Firecracker via `api.sock`, dumps `vmstate` + `mem.bin`,
+    /// compresses `mem.bin` with `zstd -1 -T2 --rm`, persists `meta.json`,
+    /// then stops the process and releases runtime resources.
+    /// Note: callers MUST never clone this snapshot to a different VM.
+    pub async fn snapshot_and_stop(&self, vm_id: &str) -> Result<u64> {
+        let snap_dir = self.mem_snapshot_path(vm_id);
+        let _ = tokio::fs::remove_dir_all(&snap_dir).await;
+        tokio::fs::create_dir_all(&snap_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.paths.mem_snapshot_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&snap_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let (api_sock, meta) = {
+            let guard = self.vms.lock().await;
+            let vm = guard
+                .get(vm_id)
+                .with_context(|| format!("vm {vm_id} not running for memory snapshot"))?;
+            let meta = MemSnapshotMeta {
+                vm_id: vm.vm_id.clone(),
+                guest_cid: vm.guest_cid,
+                net_slot: vm.net_slot,
+                tap_name: vm.tap_name.clone(),
+                guest_ip: vm.guest_ip.clone(),
+                vm_dir: vm.vm_dir.clone(),
+                created_at_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            };
+            (vm.api_sock.clone(), meta)
+        };
+
+        let api = crate::fc_api::FirecrackerApiClient::new(&api_sock);
+        api.pause().await?;
+        let vmstate = snap_dir.join("vmstate");
+        let mem_bin = snap_dir.join("mem.bin");
+        if let Err(e) = api.create_snapshot(&vmstate, &mem_bin).await {
+            let _ = api.resume().await;
+            let _ = tokio::fs::remove_dir_all(&snap_dir).await;
+            return Err(e);
+        }
+
+        // Compress mem.bin with zstd (--rm removes uncompressed mem.bin on success).
+        let zstd_out = Command::new("zstd")
+            .args(["-1", "-T2", "-f", "--rm", &mem_bin.to_string_lossy()])
+            .output()
+            .await
+            .context("failed to invoke zstd for memory snapshot")?;
+        if !zstd_out.status.success() {
+            let _ = api.resume().await;
+            let _ = tokio::fs::remove_dir_all(&snap_dir).await;
+            bail!("zstd failed: {}", String::from_utf8_lossy(&zstd_out.stderr).trim());
+        }
+
+        let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+        tokio::fs::write(snap_dir.join("meta.json"), meta_bytes).await?;
+
+        let snap_bytes = tokio::fs::metadata(snap_dir.join("mem.bin.zst"))
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+            + tokio::fs::metadata(&vmstate).await.map(|m| m.len()).unwrap_or(0);
+
+        // Tear down running child process and delete its tap so no other VM can reuse
+        // the exact `host_dev_name` recorded inside the Firecracker snapshot metadata.
+        let maybe_vm = {
+            let mut guard = self.vms.lock().await;
+            guard.remove(vm_id)
+        };
+        if let Some(mut vm) = maybe_vm {
+            let slot = vm.net_slot;
             vm.stop().await;
             self.free_slot(slot).await;
         }
+        Ok(snap_bytes)
+    }
+
+    /// Restores a VM from its **same-VM-only** compressed memory snapshot (`PUT /snapshot/load`).
+    /// Re-creates the exact original `tap` name required by Firecracker snapshot metadata.
+    pub async fn restore_from_memory_snapshot(&self, vm_id: &str) -> Result<GuestVsockClient> {
+        let snap_dir = self.mem_snapshot_path(vm_id);
+        let meta_raw = tokio::fs::read_to_string(snap_dir.join("meta.json"))
+            .await
+            .with_context(|| format!("missing memory snapshot meta.json for {vm_id}"))?;
+        let meta: MemSnapshotMeta = serde_json::from_str(&meta_raw)?;
+        let vmstate = snap_dir.join("vmstate");
+        let mem_zst = snap_dir.join("mem.bin.zst");
+        let mem_bin = snap_dir.join("mem.bin");
+
+        // Decompress mem.bin.zst -> mem.bin.
+        let zstd_out = Command::new("zstd")
+            .args(["-d", "-f", &mem_zst.to_string_lossy(), "-o", &mem_bin.to_string_lossy()])
+            .output()
+            .await
+            .context("failed to decompress mem.bin.zst")?;
+        if !zstd_out.status.success() {
+            bail!("zstd -d failed: {}", String::from_utf8_lossy(&zstd_out.stderr).trim());
+        }
+
+        // Recreate exact original tap interface (removing it from idle pool if it was pooled).
+        if let (Some(ref bridge), Some(ref tap)) = (&self.paths.l2_bridge, &meta.tap_name) {
+            {
+                let mut pool = self.tap_pool.lock().await;
+                pool.retain(|t| t != tap);
+            }
+            setup_tap(bridge, tap).await?;
+        }
+        if let Some(slot) = meta.net_slot {
+            self.used_slots.lock().await.insert(slot);
+        }
+
+        let _ = tokio::fs::remove_dir_all(&meta.vm_dir).await;
+        tokio::fs::create_dir_all(&meta.vm_dir).await?;
+        let api_sock = meta.vm_dir.join("api.sock");
+        let vsock_uds = meta.vm_dir.join("vsock.sock");
+        let console_path = meta.vm_dir.join("console.log");
+        let log_file = std::fs::File::create(&console_path)?;
+        let log_err = log_file.try_clone()?;
+
+        let mut child = Command::new(&self.paths.firecracker_bin)
+            .args(["--api-sock"])
+            .arg(&api_sock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn firecracker for snapshot restore")?;
+
+        let api_wait = Instant::now();
+        while !api_sock.exists() {
+            if api_wait.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill().await;
+                bail!("timed out waiting for firecracker api.sock on restore of {vm_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let api = crate::fc_api::FirecrackerApiClient::new(&api_sock);
+        if let Err(e) = api.load_snapshot(&vmstate, &mem_bin).await {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = tokio::fs::remove_file(&mem_bin).await;
+            if let Some(ref tap) = meta.tap_name {
+                let _ = cleanup_tap(tap).await;
+            }
+            self.free_slot(meta.net_slot).await;
+            return Err(e);
+        }
+
+        let client = GuestVsockClient::new(&vsock_uds);
+        let ready_start = Instant::now();
+        while ready_start.elapsed() < Duration::from_secs(5) {
+            if client.health().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Snapshot successfully restored — drop snapshot artifacts to keep disk bounded.
+        let _ = tokio::fs::remove_dir_all(&snap_dir).await;
+
+        let mut guard = self.vms.lock().await;
+        guard.insert(
+            vm_id.to_string(),
+            RunningVm {
+                vm_id: vm_id.to_string(),
+                guest_cid: meta.guest_cid,
+                net_slot: meta.net_slot,
+                tap_name: meta.tap_name,
+                guest_ip: meta.guest_ip,
+                vm_dir: meta.vm_dir,
+                api_sock,
+                vsock_uds,
+                client: client.clone(),
+                child,
+            },
+        );
+        Ok(client)
     }
 
     pub async fn api_client_for(&self, vm_id: &str) -> Option<crate::fc_api::FirecrackerApiClient> {

@@ -1,3 +1,5 @@
+mod proxy;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,6 +126,40 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let cred_proxy = CredentialProxy::new();
+
+    // Optional Phase 2 host-side credential forwarding proxy listener (e.g. 172.16.0.1:7421).
+    if let Ok(bind_s) = std::env::var("BOXD_CRED_PROXY_BIND") {
+        if !bind_s.trim().is_empty() {
+            let addr: SocketAddr = bind_s.parse().context("invalid BOXD_CRED_PROXY_BIND")?;
+            let cp = cred_proxy.clone();
+            tokio::spawn(async move {
+                let app = proxy::build_cred_proxy_router(cp);
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        tracing::info!("boxd-cred-proxy listening on http://{addr}");
+                        let _ = axum::serve(listener, app).await;
+                    }
+                    Err(e) => tracing::error!("failed to bind boxd-cred-proxy on {addr}: {e}"),
+                }
+            });
+        }
+    }
+
+    // Optional lightweight SSH TCP relay listener (e.g. 127.0.0.1:2222 -> 172.16.0.2:22).
+    if let (Ok(listen_s), Ok(target)) = (
+        std::env::var("BOXD_SSH_BIND_ADDR"),
+        std::env::var("BOXD_SSH_TARGET"),
+    ) {
+        if !listen_s.trim().is_empty() && !target.trim().is_empty() {
+            let addr: SocketAddr = listen_s.parse().context("invalid BOXD_SSH_BIND_ADDR")?;
+            tokio::spawn(async move {
+                if let Err(e) = proxy::run_ssh_tcp_relay(addr, target).await {
+                    tracing::error!("boxd-ssh relay error: {e}");
+                }
+            });
+        }
+    }
+
     let app = build_router(AppState {
         store,
         storage,

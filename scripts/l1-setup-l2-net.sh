@@ -11,6 +11,7 @@ BR="${BOXD_L2_BRIDGE:-br-boxd-l2}"
 GW_CIDR="${BOXD_L2_GW_CIDR:-172.16.0.1/24}"
 GW_IP="${GW_CIDR%/*}"
 S3_PORT="${BOXD_S3_PORT:-9000}"
+CRED_PROXY_PORT="${BOXD_CRED_PROXY_PORT:-7421}"
 
 if ! ip link show "$BR" >/dev/null 2>&1; then
   sudo ip link add name "$BR" type bridge
@@ -31,7 +32,7 @@ table inet boxd_l1_l2_guard {
     chain input {
         type filter hook input priority -10; policy accept;
         iifname "$BR" ct state established,related accept
-        iifname "$BR" ip daddr $GW_IP tcp dport $S3_PORT accept
+        iifname "$BR" ip daddr $GW_IP tcp dport { $S3_PORT, $CRED_PROXY_PORT } accept
         iifname "$BR" udp dport { 53, 67 } accept
         iifname "$BR" tcp dport 53 accept
         iifname "$BR" drop

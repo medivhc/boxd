@@ -148,8 +148,17 @@
   - `POST /mcp` `tools/call` `project_fast_check`：**`exitCode=0`（`3 ms`）**，输出 `WARMED_BY_PIPELINE_OK\nFILE_UPLOAD_OK`。
   - 删除后 `br-boxd-l2` 残留 TAP → **`0`**。
 
-## 15. 当前组件与代码状态
+## 15. L0 vs L2 `rustc` 编译开销与真实 `cred-proxy` HTTPS 转发实测（`Runtime-verified`）
+
+- **L0 裸金属 vs L2 嵌套 KVM 编译耗时对比**（纯 Rust 20 函数 `-O` 微基准，3 次测量）：
+  - **L0 裸金属**（`rustc 1.99.0`）：`50ms / 47ms / 48ms`（均值 **`48 ms`**）。
+  - **L2 嵌套 KVM**（`rustc 1.100.1`）：冷启动第 1 次 `556 ms`（二进制与页缓存冷载入），预热后 **`62 ms / 56 ms`**（第 3 次相对 L0 约 `+16.7%`，受限于 Ubuntu 20.04 `5.15` L0 内核与极小基准放大进程启动噪声）。
+- **真实 L2 → L1 `boxd-cred-proxy`（`172.16.0.1:7421`）转发实测**（[proxy.rs](../crates/boxd-server/src/proxy.rs)）：
+  - 真实 Token 经 `curl --config -` stdin 注入，**永不进入 L2 内存或 `/proc/<pid>/cmdline`**。
+  - 从 L2 内发起探测：`bad_cap` → **`401`**、`evil_host` → **`403`**、`http://` → **`400`**、`https://api.github.com/zen`（注入 dummy token）→ **`401`**（GitHub 真实响应）、`172.16.0.1:7420` → **`BLOCKED`**、删 VM 后能力令牌吊销 → **`401`**、残留 TAP → **`0`**。
+
+## 16. 当前组件与代码状态
 
 - **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，含 `CONFIG_IP_PNP`）。
-- **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`、`rustfs.service`、`boxd-server.service` 均 `active`/`enabled`。
+- **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`（开放 `9000` + `7421`，封死 `7420` + `22`）、`rustfs.service`、`boxd-server.service`（`7420` 回环 + `7421` L2 网桥 `cred-proxy`）均 `active`/`enabled`。
 - **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。

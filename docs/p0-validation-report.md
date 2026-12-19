@@ -79,8 +79,17 @@
   - 确认存在：`Cargo.lock`、`web/package-lock.json`、`apps/nexus-management/package-lock.json`、`tools/build-clash-rs.sh`、`tools/check.py`、`tools/ci_plan.py`。
   - **发现并修正 2 项漂移**：仓库 HEAD 不存在 `rust-toolchain.toml` 与 `android/build.gradle`，已从 [nexus-next.toml](../.boxd/nexus-next.toml) 移除，避免指纹计算漂移。
 
-## 9. 当前组件与代码状态
+## 9. 真实 `dev-full-v1.ext4`（Ubuntu 24.04 工具链盘）实测（`Runtime-verified`）
+
+- 构建脚本：[l1-build-dev-full.sh](../scripts/l1-build-dev-full.sh)（清华源 `debootstrap noble`，**1m 52s** 完成，8G 稀疏盘实占 **1.3G**）。
+- 通过 `boxd-server`（`BOXD_RUNTIME_MODE=firecracker BOXD_ROOTFS_PATH=/var/lib/boxd/images/dev-full-v1.ext4`）真实拉起 Firecracker `v1.19.0`：
+  - 冷启动至 `AF_VSOCK :5000 /health` 就绪：**`1063 ms`**。
+  - `/exec` 实测工具链：`Ubuntu 24.04 LTS`、`clang 18.1.3`、`mold 2.30.0`、`sccache 0.21.0`、`git 2.43.0`、`Python 3.12.3`、`SCCACHE_S3_RW_MODE=READ_ONLY`、`SCCACHE_S3_NO_CREDENTIALS=true`、`/etc/cargo/config.toml`（`ustc` sparse index）。
+- **待补充项**：按需在 `dev-full-v1.ext4` 内安装 `rustup`（`rsproxy.cn`）/ `cargo-nextest` / Node 22 / Android NDK，并接入 `nexus` join token 后常驻运行。
+
+## 10. 当前组件与代码状态
 
 - **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`。
+- **L1 `br-boxd-l2` 网桥隔离**：已配置 `172.16.0.1/24` + `boxd_l1_l2_guard`（阻断 L2↔L2 与 L2→L1 控制面，仅放行 `172.16.0.1:9000` 与 DNS/DHCP）。
 - **`nexus 0.6.11`**：已直连安装至 L1 `/usr/local/bin/nexus`（16 MB），待 join token。
-- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **9/9 PASSED**，release 二进制已部署 L1。
+- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。

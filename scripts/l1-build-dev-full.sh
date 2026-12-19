@@ -43,6 +43,11 @@ sudo install -m 0755 "$SCCACHE_BIN" "$MNT/usr/local/bin/sccache"
 # Pre-create mountpoints because rootfs is mounted strictly read-only (`root=/dev/vda ro`).
 sudo mkdir -p "$MNT/data" "$MNT/run/secrets" "$MNT/tmp"
 sudo chmod 1777 "$MNT/tmp"
+# Public China DNS (AliDNS + DNSPod) so L2 resolves mirrors through L1 NAT without touching RFC1918.
+sudo tee "$MNT/etc/resolv.conf" >/dev/null <<'EOF'
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+EOF
 
 sudo tee "$MNT/etc/profile.d/boxd-sccache.sh" >/dev/null <<'EOF'
 export RUSTC_WRAPPER=/usr/local/bin/sccache

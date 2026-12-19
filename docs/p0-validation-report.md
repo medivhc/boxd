@@ -128,7 +128,17 @@
   - **踩坑记录**：`dev-full-v1.ext4` 默认导出 `SCCACHE_S3_NO_CREDENTIALS=true`，Warmup VM 注入 RW Key 时必须先 **`unset SCCACHE_S3_NO_CREDENTIALS`**，否则 `sccache` 报错拒绝启动。
   - Warmup L2（`172.16.0.2`, RW）写入后，全新独立无凭据 RO L2（`172.16.0.3`, `NO_CREDENTIALS=true` + `READ_ONLY`）：**`Cache hits rate = 100.00%`**，**`Cache errors = 0`**。
 
-## 13. 当前组件与代码状态
+## 13. L2 出网 NAT、双层防火墙、交互式 `/ui` 与真实项目注册（`Runtime-verified`）
+
+- **L2 出网 NAT + AliDNS**：`dev-full-v1.ext4` 写入 `/etc/resolv.conf`（`223.5.5.5` / `119.29.29.29`），[l1-setup-l2-net.sh](../scripts/l1-setup-l2-net.sh) 增加 `forward` RFC1918/`172.168.0.0/16`/IMDS/DoT853 纵深阻断与 `postrouting` NAT `masquerade`。
+- **L2 内实测**：
+  - `https://mirrors.tuna.tsinghua.edu.cn/ubuntu/` → **HTTP `200`（`0.127s`）**
+  - `172.168.8.1:80` / `192.168.133.1:22` / `DoT 853` / `172.16.0.1:7420` → **全部 `BLOCKED_OK`**
+- **线上项目与控制台**：
+  - `POST /v1/projects` 成功注册真实 [nexus-next.toml](../.boxd/nexus-next.toml)，`POST /v1/projects/medivhc-nexus-next/warmup` 返回 `202 Accepted`。
+  - 升级内置 `/ui`（状态水位、新建/休眠/唤醒/回滚/日志/销毁、实时 SSE 事件流），已部署并经 `GET /ui` 实测可用。
+
+## 14. 当前组件与代码状态
 
 - **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，含 `CONFIG_IP_PNP`）。
 - **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`、`rustfs.service`、`boxd-server.service` 均 `active`/`enabled`。

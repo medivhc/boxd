@@ -41,8 +41,24 @@ table inet boxd_l1_l2_guard {
         type filter hook forward priority -10; policy accept;
         # Block L2 <-> L2 lateral traffic inside the bridge
         iifname "$BR" oifname "$BR" drop
+        # Block DNS-over-TLS (853)
         iifname "$BR" tcp dport 853 drop
         iifname "$BR" udp dport 853 drop
+        # Block L2 -> RFC1918/LAN/IMDS/loopback directly (defense-in-depth alongside L0 guard)
+        iifname "$BR" ip daddr {
+            10.0.0.0/8,
+            172.16.0.0/12,
+            172.168.0.0/16,
+            192.168.0.0/16,
+            100.64.0.0/10,
+            169.254.0.0/16,
+            127.0.0.0/8
+        } drop
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        ip saddr 172.16.0.0/24 oifname != "$BR" masquerade
     }
 }
 EOF

@@ -1031,37 +1031,142 @@ async fn ui_page() -> Html<&'static str> {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>boxd 控制台</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; background: #0f1115; color: #e6edf3; }
-    .bar { display: flex; gap: 16px; padding: 12px 16px; background: #161b22; border-radius: 10px; border: 1px solid #30363d; margin-bottom: 20px; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 1024px; margin: 20px auto; padding: 0 16px; background: #0d1117; color: #e6edf3; }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .bar { display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 16px; background: #161b22; border-radius: 10px; border: 1px solid #30363d; margin-bottom: 16px; font-size: 14px; }
     .card { padding: 14px 16px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; margin-bottom: 12px; }
-    input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; }
-    button { background: #238636; color: white; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-    pre { background: #0d1117; padding: 10px; border-radius: 8px; overflow: auto; max-height: 280px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; background: #21262d; border: 1px solid #30363d; }
+    .running { background: #12261e; border-color: #238636; color: #3fb950; }
+    .stopped { background: #2d1b1b; border-color: #f85149; color: #ff7b72; }
+    input, button { border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+    input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; }
+    button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; cursor: pointer; }
+    button.primary { background: #238636; border-color: #2ea043; color: #fff; }
+    button.danger { background: #da3633; border-color: #f85149; color: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #21262d; }
+    pre { background: #0d1117; border: 1px solid #21262d; padding: 10px; border-radius: 8px; overflow: auto; max-height: 240px; font-size: 12px; }
+    .muted { color: #8b949e; font-size: 12px; }
   </style>
 </head>
 <body>
   <h2>boxd 私有沙箱控制台</h2>
   <div class="bar">
-    <span>状态: <strong id="status">loading...</strong></span>
+    <span>状态: <strong id="status">...</strong></span>
+    <span>运行时: <strong id="runtime">-</strong></span>
+    <span>活跃 MicroVM: <strong id="active">0</strong></span>
     <span>存储: <strong id="storage">-</strong></span>
     <span>编译槽位: <strong id="slots">-</strong></span>
   </div>
-  <div class="card">
-    <input id="token" type="password" placeholder="Bearer Token" />
-    <button onclick="loadVms()">刷新 VM 列表</button>
+  <div class="card row">
+    <input id="token" type="password" placeholder="BOXD_API_TOKEN" style="width:260px" />
+    <button class="primary" onclick="refreshAll()">连接并刷新</button>
+    <input id="proj" placeholder="project_id" value="nexus-next" style="width:130px" />
+    <input id="vmname" placeholder="可选名称" style="width:120px" />
+    <button class="primary" onclick="createVm()">+ 新建沙箱</button>
+    <span id="conn" class="muted">未连接 SSE</span>
   </div>
-  <pre id="out">输入 Token 后点击刷新查看 VM 与实时事件。</pre>
+  <div class="card">
+    <h4 style="margin:0 0 8px 0">沙箱列表</h4>
+    <table>
+      <thead><tr><th>ID / 名称</th><th>项目</th><th>状态</th><th>冷却(s)</th><th>规格</th><th>操作</th></tr></thead>
+      <tbody id="vms"><tr><td colspan="6" class="muted">输入 Token 后点击“连接并刷新”</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h4 style="margin:0 0 8px 0">实时事件流 / 日志输出</h4>
+    <pre id="out">等待连接...</pre>
+  </div>
   <script>
-    fetch('/v1/health').then(r => r.json()).then(d => {
+    const out = document.getElementById('out');
+    let es = null;
+    function hdr() {
+      const tok = document.getElementById('token').value.trim();
+      return { 'Authorization': `Bearer ${tok}`, 'Content-Type': 'application/json' };
+    }
+    async function loadHealth() {
+      const d = await (await fetch('/v1/health')).json();
       document.getElementById('status').textContent = d.status;
+      document.getElementById('runtime').textContent = d.runtime_mode || '-';
+      document.getElementById('active').textContent = d.active_microvms ?? 0;
       document.getElementById('storage').textContent = d.storage_backend;
       document.getElementById('slots').textContent = `${d.build_slots_available}/${d.build_slots_capacity}`;
-    });
-    async function loadVms() {
-      const tok = document.getElementById('token').value;
-      const res = await fetch('/v1/vms', { headers: { Authorization: `Bearer ${tok}` } });
-      document.getElementById('out').textContent = JSON.stringify(await res.json(), null, 2);
     }
+    async function refreshAll() {
+      await loadHealth();
+      const res = await fetch('/v1/vms', { headers: hdr() });
+      if (!res.ok) { out.textContent = `鉴权失败: HTTP ${res.status}`; return; }
+      const data = await res.json();
+      const tbody = document.getElementById('vms');
+      if (!data.vms.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无沙箱</td></tr>';
+      } else {
+        tbody.innerHTML = data.vms.map(item => {
+          const v = item.vm;
+          return `<tr>
+            <td><strong>${v.name}</strong><div class="muted">${v.id}</div></td>
+            <td>${v.project_id}</td>
+            <td><span class="badge ${v.state}">${v.state}</span></td>
+            <td>${item.remaining_cooldown_secs}</td>
+            <td>${v.vcpus}C / ${v.mem_mib}M</td>
+            <td class="row">
+              <button onclick="vmAction('${v.id}','suspend')">休眠</button>
+              <button onclick="vmAction('${v.id}','resume')">唤醒</button>
+              <button onclick="vmAction('${v.id}','restore')">回滚</button>
+              <button onclick="showLogs('${v.id}')">日志</button>
+              <button class="danger" onclick="delVm('${v.id}','${v.name}')">销毁</button>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+      connectSse();
+    }
+    async function createVm() {
+      const body = { project_id: document.getElementById('proj').value.trim() || 'demo' };
+      const nm = document.getElementById('vmname').value.trim();
+      if (nm) body.name = nm;
+      const r = await fetch('/v1/vms', { method: 'POST', headers: hdr(), body: JSON.stringify(body) });
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+      await refreshAll();
+    }
+    async function vmAction(id, act) {
+      const r = await fetch(`/v1/vms/${id}/${act}`, { method: 'POST', headers: hdr(), body: '{}' });
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+      await refreshAll();
+    }
+    async function showLogs(id) {
+      const r = await fetch(`/v1/vms/${id}/logs?limit=20`, { headers: hdr() });
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+    }
+    async function delVm(id, name) {
+      if (!confirm(`确认销毁沙箱 ${name} (${id})？`)) return;
+      const h = hdr(); h['X-Confirm-Delete'] = name;
+      const r = await fetch(`/v1/vms/${id}`, { method: 'DELETE', headers: h });
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+      await refreshAll();
+    }
+    function connectSse() {
+      if (es) return;
+      const tok = document.getElementById('token').value.trim();
+      if (!tok) return;
+      fetch('/v1/events/stream', { headers: { 'Authorization': `Bearer ${tok}` } }).then(async res => {
+        if (!res.ok) return;
+        document.getElementById('conn').textContent = 'SSE 已连接';
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = dec.decode(value);
+          if (chunk.includes('data:')) {
+            out.textContent = chunk + '\n' + out.textContent.slice(0, 4000);
+            loadHealth();
+          }
+        }
+      });
+      es = true;
+    }
+    loadHealth();
   </script>
 </body>
 </html>"#,

@@ -60,6 +60,14 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(v) = std::env::var("BOXD_RUNTIME_DIR") {
                 paths.runtime_dir = PathBuf::from(v);
             }
+            if let Ok(v) = std::env::var("BOXD_L2_BRIDGE") {
+                if !v.trim().is_empty() {
+                    paths.l2_bridge = Some(v);
+                }
+            }
+            if let Ok(v) = std::env::var("BOXD_L2_GW_IP") {
+                paths.l2_gateway_ip = v;
+            }
             Some(FirecrackerManager::new(paths))
         }
         "mock" => None,

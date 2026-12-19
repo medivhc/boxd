@@ -113,8 +113,23 @@
   - **离线日志留存**：VM 删除后 `GET /v1/vms/:id/logs` 仍可读取完整历史（`1` 条）。
 - **`boxd-l2-net.service`**：已安装启用，`br-boxd-l2` + `boxd_l1_l2_guard` 开机自启。
 
-## 12. 当前组件与代码状态
+## 12. 跨设备 Nexus 可见性、per-VM `tap` 网络隔离与跨 MicroVM `sccache` 实测（`Runtime-verified`）
 
-- **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）。
-- **L1 `br-boxd-l2` 网桥隔离**：`boxd-l2-net.service` `active`/`enabled`。
+- **跨设备 Nexus 验证**：远端管理节点 `anchor`（`racknerd-1e8245e`）执行 `nexus ls boxd-l1` 可见已发布的 `boxd-l1/boxd-api`（`http`, `BOXD_API_URL=http://{addr}`），`boxd-l1` 健康检查探针 **`可用`（0 ms）**。
+- **per-VM `tap` + `CAP_NET_ADMIN`**：[runtime.rs](../crates/boxd-foundation/src/runtime.rs) 与 [boxd-server.service](../deploy/boxd-server.service)（`AmbientCapabilities=CAP_NET_ADMIN`）为每台 L2 自动创建 `tap<suffix>` 并挂接 `br-boxd-l2`，经 `vmlinux-6.1.155` 内核 `CONFIG_IP_PNP` 零 DHCP 自动分配 `172.16.0.x/24`。
+- **双 L2 实测隔离矩阵**：
+  - `172.16.0.1:9000` (`rustfs /health`) → **HTTP `200`**
+  - `172.16.0.1:9000/boxd-sccache/l2-poison` (`PUT`) → **HTTP `403`**（防投毒生效）
+  - `172.16.0.1:7420` (`boxd-server`) → **BLOCKED**
+  - `172.16.0.1:22` (L1 SSH) → **BLOCKED**
+  - `172.16.0.3` → `172.16.0.2:5000` (L2 ↔ L2 横向) → **BLOCKED**
+  - 两台 VM 删除后 `br-boxd-l2` 残留 TAP 数 → **`0`**
+- **跨 MicroVM `sccache 0.21.0` 实测（`clang`）**：
+  - **踩坑记录**：`dev-full-v1.ext4` 默认导出 `SCCACHE_S3_NO_CREDENTIALS=true`，Warmup VM 注入 RW Key 时必须先 **`unset SCCACHE_S3_NO_CREDENTIALS`**，否则 `sccache` 报错拒绝启动。
+  - Warmup L2（`172.16.0.2`, RW）写入后，全新独立无凭据 RO L2（`172.16.0.3`, `NO_CREDENTIALS=true` + `READ_ONLY`）：**`Cache hits rate = 100.00%`**，**`Cache errors = 0`**。
+
+## 13. 当前组件与代码状态
+
+- **Firecracker CI 内核**：`firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，含 `CONFIG_IP_PNP`）。
+- **L1 常驻服务**：`nexus.service`（user）、`boxd-l2-net.service`、`rustfs.service`、`boxd-server.service` 均 `active`/`enabled`。
 - **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。

@@ -145,15 +145,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Optional lightweight SSH TCP relay listener (e.g. 127.0.0.1:2222 -> 172.16.0.2:22).
-    if let (Ok(listen_s), Ok(target)) = (
-        std::env::var("BOXD_SSH_BIND_ADDR"),
-        std::env::var("BOXD_SSH_TARGET"),
-    ) {
-        if !listen_s.trim().is_empty() && !target.trim().is_empty() {
+    // Optional lightweight dynamic SSH TCP relay listener (e.g. 127.0.0.1:2222 -> latest L2:22).
+    if let Ok(listen_s) = std::env::var("BOXD_SSH_BIND_ADDR") {
+        if !listen_s.trim().is_empty() {
             let addr: SocketAddr = listen_s.parse().context("invalid BOXD_SSH_BIND_ADDR")?;
+            let fallback = std::env::var("BOXD_SSH_TARGET").ok().filter(|s| !s.trim().is_empty());
+            let rt_clone = runtime.clone();
             tokio::spawn(async move {
-                if let Err(e) = proxy::run_ssh_tcp_relay(addr, target).await {
+                if let Err(e) = proxy::run_ssh_tcp_relay(addr, rt_clone, fallback).await {
                     tracing::error!("boxd-ssh relay error: {e}");
                 }
             });

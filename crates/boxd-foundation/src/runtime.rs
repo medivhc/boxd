@@ -50,6 +50,7 @@ pub struct RunningVm {
     pub tap_name: Option<String>,
     pub guest_ip: Option<String>,
     pub vm_dir: PathBuf,
+    pub api_sock: PathBuf,
     pub vsock_uds: PathBuf,
     pub client: GuestVsockClient,
     child: Child,
@@ -145,6 +146,7 @@ impl FirecrackerManager {
         let _ = tokio::fs::remove_dir_all(&vm_dir).await;
         tokio::fs::create_dir_all(&vm_dir).await?;
 
+        let api_sock = vm_dir.join("api.sock");
         let vsock_uds = vm_dir.join("vsock.sock");
         let cfg_path = vm_dir.join("config.json");
         let console_path = vm_dir.join("console.log");
@@ -216,7 +218,9 @@ impl FirecrackerManager {
         let log_err = log_file.try_clone()?;
 
         let mut child = match Command::new(&self.paths.firecracker_bin)
-            .args(["--no-api", "--config-file"])
+            .args(["--api-sock"])
+            .arg(&api_sock)
+            .args(["--config-file"])
             .arg(&cfg_path)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
@@ -299,6 +303,7 @@ impl FirecrackerManager {
                 tap_name: tap_name_opt,
                 guest_ip,
                 vm_dir,
+                api_sock,
                 vsock_uds,
                 client: client.clone(),
                 child,
@@ -315,6 +320,15 @@ impl FirecrackerManager {
     pub async fn guest_ip_for(&self, vm_id: &str) -> Option<String> {
         let guard = self.vms.lock().await;
         guard.get(vm_id).and_then(|v| v.guest_ip.clone())
+    }
+
+    /// Returns the guest IP of the most recently active running VM (used by dynamic `boxd-ssh`).
+    pub async fn latest_guest_ip(&self) -> Option<String> {
+        let guard = self.vms.lock().await;
+        guard
+            .values()
+            .max_by_key(|v| v.guest_cid)
+            .and_then(|v| v.guest_ip.clone())
     }
 
     pub async fn exec(&self, vm_id: &str, cmd: &str) -> Result<GuestExecResponse> {
@@ -348,6 +362,13 @@ impl FirecrackerManager {
             vm.stop().await;
             self.free_slot(slot).await;
         }
+    }
+
+    pub async fn api_client_for(&self, vm_id: &str) -> Option<crate::fc_api::FirecrackerApiClient> {
+        let guard = self.vms.lock().await;
+        guard
+            .get(vm_id)
+            .map(|v| crate::fc_api::FirecrackerApiClient::new(&v.api_sock))
     }
 
     pub async fn active_count(&self) -> usize {

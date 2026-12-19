@@ -53,7 +53,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/suspend", post(suspend_vm))
         .route("/v1/vms/:id/resume", post(resume_vm))
         .route("/v1/vms/:id/exec", post(exec_vm))
+        .route("/v1/vms/:id/ssh", get(get_vm_ssh))
         .route("/v1/vms/:id/files", put(put_vm_file))
+        .route("/v1/vms/:id/files/chunk", put(put_vm_file_chunk))
+        .route("/v1/vms/:id/files/commit", post(commit_vm_file_chunks))
+        .route("/v1/vms/:id/pause", post(pause_vm_api))
+        .route("/v1/vms/:id/unpause", post(unpause_vm_api))
         .route("/v1/vms/:id/secrets", post(inject_vm_secret))
         .route("/v1/vms/:id/capabilities", post(register_vm_capability))
         .route("/v1/cred-proxy/authorize", post(authorize_capability))
@@ -65,6 +70,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/stats", get(stats))
         .route("/ui", get(ui_page))
         .merge(protected)
         .with_state(state)
@@ -107,6 +113,187 @@ fn emit_event(state: &AppState, kind: &str, data: Value) {
         "ts": Utc::now().to_rfc3339(),
         "data": data,
     }));
+}
+
+async fn stats(State(state): State<AppState>) -> Json<Value> {
+    let vms = state.store.list_vms().await.unwrap_or_default();
+    let running = vms.iter().filter(|v| v.state == VmState::Running).count();
+    let paused = vms.iter().filter(|v| v.state == VmState::Paused).count();
+    let stopped = vms.iter().filter(|v| v.state == VmState::Stopped).count();
+    let active_microvms = match state.runtime {
+        Some(ref rt) => rt.active_count().await,
+        None => 0,
+    };
+    let projects = state.store.list_projects().await.unwrap_or_default().len();
+    Json(json!({
+        "vms": { "total": vms.len(), "running": running, "paused": paused, "stopped": stopped },
+        "active_microvms": active_microvms,
+        "projects": projects,
+        "build_slots_available": state.build_sem.available(),
+        "build_slots_capacity": state.build_sem.capacity(),
+        "storage_backend": format!("{:?}", state.storage.kind()),
+        "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
+        "max_paused_vms": state.policy.max_paused_vms,
+        "min_residency_secs": state.policy.min_residency_secs,
+    }))
+}
+
+async fn pause_vm_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    if let Some(ref rt) = state.runtime {
+        if let Some(api) = rt.api_client_for(&vm.id).await {
+            if let Err(e) = api.pause().await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+            }
+        }
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Paused, false).await;
+    emit_event(&state, "vm_paused", json!({ "vm_id": vm.id }));
+    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "paused" })))
+}
+
+async fn unpause_vm_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    if let Some(ref rt) = state.runtime {
+        if let Some(api) = rt.api_client_for(&vm.id).await {
+            if let Err(e) = api.resume().await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+            }
+        }
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
+    emit_event(&state, "vm_unpaused", json!({ "vm_id": vm.id }));
+    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "running" })))
+}
+
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
+}
+
+#[derive(Deserialize)]
+struct ChunkQuery {
+    upload_id: String,
+    index: usize,
+}
+
+async fn put_vm_file_chunk(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChunkQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !is_safe_segment(&id) || !is_safe_segment(&q.upload_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id or upload_id" })));
+    }
+    match state.store.get_vm(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+    let dir = PathBuf::from(format!("/var/lib/boxd/uploads/{id}/{}", q.upload_id));
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+    let part = dir.join(format!("{:06}.part", q.index));
+    if let Err(e) = tokio::fs::write(&part, &body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+    (StatusCode::OK, Json(json!({ "uploadId": q.upload_id, "index": q.index, "bytes": body.len() })))
+}
+
+#[derive(Deserialize)]
+struct CommitUploadRequest {
+    upload_id: String,
+    total_chunks: usize,
+    dest_name: String,
+}
+
+async fn commit_vm_file_chunks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CommitUploadRequest>,
+) -> impl IntoResponse {
+    if !is_safe_segment(&id) || !is_safe_segment(&req.upload_id) || !is_safe_segment(&req.dest_name) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id, upload_id, or dest_name" })));
+    }
+    if req.total_chunks == 0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "total_chunks must be > 0" })));
+    }
+    match state.store.get_vm(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+    let dir = PathBuf::from(format!("/var/lib/boxd/uploads/{id}/{}", req.upload_id));
+    let out_path = PathBuf::from(format!("/var/lib/boxd/uploads/{id}/{}", req.dest_name));
+    if let Some(parent) = out_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let dir_cl = dir.clone();
+    let out_cl = out_path.clone();
+    let total_chunks = req.total_chunks;
+    let stream_res = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, String)> {
+        use std::io::Write;
+        let mut out = std::fs::File::create(&out_cl)?;
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        for idx in 0..total_chunks {
+            let part = dir_cl.join(format!("{idx:06}.part"));
+            let mut f = std::fs::File::open(&part).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing chunk {idx}: {e}"))
+            })?;
+            loop {
+                use std::io::Read;
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                total_bytes += n as u64;
+            }
+        }
+        out.flush()?;
+        Ok((total_bytes, hex::encode(hasher.finalize())))
+    })
+    .await;
+
+    let (total_bytes, sha) = match stream_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return (code, Json(json!({ "error": e.to_string() })));
+        }
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    emit_event(&state, "file_upload_committed", json!({ "vm_id": id, "dest": req.dest_name, "bytes": total_bytes, "sha256": sha }));
+    (StatusCode::OK, Json(json!({
+        "vmId": id,
+        "stagedPath": out_path.to_string_lossy(),
+        "bytes": total_bytes,
+        "sha256": sha
+    })))
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -942,12 +1129,40 @@ async fn exec_vm(
     }
 }
 
+async fn get_vm_ssh(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let guest_ip = match state.runtime {
+        Some(ref rt) => rt.guest_ip_for(&vm.id).await,
+        None => None,
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "vmId": vm.id,
+            "user": "root",
+            "host": "127.0.0.1",
+            "port": 2222,
+            "guestIp": guest_ip,
+            "nexusService": "boxd-l1/boxd-ssh"
+        })),
+    )
+}
+
 #[derive(Deserialize)]
 struct RegisterCapabilityRequest {
     secret_name: String,
     real_token: String,
     #[serde(default)]
     allowed_hosts: Vec<String>,
+    #[serde(default)]
+    allowed_path_prefixes: Vec<String>,
 }
 
 async fn register_vm_capability(
@@ -968,7 +1183,14 @@ async fn register_vm_capability(
     };
     state
         .cred_proxy
-        .register(&cap_token, &vm.id, &req.secret_name, &req.real_token, hosts)
+        .register_scoped(
+            &cap_token,
+            &vm.id,
+            &req.secret_name,
+            &req.real_token,
+            hosts,
+            req.allowed_path_prefixes,
+        )
         .await;
     // Real token stays strictly in L1 memory; response returns only the ephemeral capability token.
     (
@@ -1004,6 +1226,10 @@ async fn authorize_capability(
         ProxyDecision::ForbiddenHost(host) => (
             StatusCode::FORBIDDEN,
             Json(json!({ "allowed": false, "error": format!("host not allow-listed: {host}") })),
+        ),
+        ProxyDecision::ForbiddenPath(path) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "allowed": false, "error": format!("path not allow-listed: {path}") })),
         ),
         ProxyDecision::Unauthorized => (
             StatusCode::UNAUTHORIZED,

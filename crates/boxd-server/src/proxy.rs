@@ -57,7 +57,10 @@ async fn forward_handler(
             .into_response();
     }
     let after_scheme = &target_url["https://".len()..];
-    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let (host_port, url_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
     if host_port.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -66,12 +69,23 @@ async fn forward_handler(
             .into_response();
     }
 
-    let real_token = match state.cred_proxy.authorize(cap_token, host_port).await {
+    let real_token = match state
+        .cred_proxy
+        .authorize_url(cap_token, host_port, url_path)
+        .await
+    {
         ProxyDecision::Allow { injected_bearer } => injected_bearer,
         ProxyDecision::ForbiddenHost(h) => {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": format!("host not allow-listed: {h}") })),
+            )
+                .into_response();
+        }
+        ProxyDecision::ForbiddenPath(p) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": format!("path not allow-listed: {p}") })),
             )
                 .into_response();
         }
@@ -141,13 +155,29 @@ async fn forward_handler(
 }
 
 /// Minimal TCP relay binding `listen_addr` (e.g. `127.0.0.1:2222`) and forwarding
-/// raw SSH bytes to `target_addr` (e.g. an L2 VM's `172.16.0.2:22`).
-pub async fn run_ssh_tcp_relay(listen_addr: SocketAddr, target_addr: String) -> anyhow::Result<()> {
+/// raw SSH bytes dynamically to the latest running L2 VM's `<guest_ip>:22`,
+/// or a fixed `fallback_target` when configured.
+pub async fn run_ssh_tcp_relay(
+    listen_addr: SocketAddr,
+    runtime: Option<boxd_foundation::runtime::FirecrackerManager>,
+    fallback_target: Option<String>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
-    tracing::info!("boxd-ssh tcp relay listening on {listen_addr} -> {target_addr}");
+    tracing::info!("boxd-ssh tcp relay listening on {listen_addr} (dynamic={})", runtime.is_some());
     loop {
         let (mut inbound, peer) = listener.accept().await?;
-        let target = target_addr.clone();
+        let target = if let Some(ref rt) = runtime {
+            rt.latest_guest_ip()
+                .await
+                .map(|ip| format!("{ip}:22"))
+                .or_else(|| fallback_target.clone())
+        } else {
+            fallback_target.clone()
+        };
+        let Some(target) = target else {
+            tracing::warn!(%peer, "ssh relay rejected: no running L2 VM with guest IP");
+            continue;
+        };
         tokio::spawn(async move {
             match TcpStream::connect(&target).await {
                 Ok(mut outbound) => {

@@ -87,9 +87,22 @@
   - `/exec` 实测工具链：`Ubuntu 24.04 LTS`、`clang 18.1.3`、`mold 2.30.0`、`sccache 0.21.0`、`git 2.43.0`、`Python 3.12.3`、`SCCACHE_S3_RW_MODE=READ_ONLY`、`SCCACHE_S3_NO_CREDENTIALS=true`、`/etc/cargo/config.toml`（`ustc` sparse index）。
 - **待补充项**：按需在 `dev-full-v1.ext4` 内安装 `rustup`（`rsproxy.cn`）/ `cargo-nextest` / Node 22 / Android NDK，并接入 `nexus` join token 后常驻运行。
 
-## 10. 当前组件与代码状态
+## 10. Nexus 入网与 L1 常驻服务实测（`Runtime-verified`）
+
+- **Nexus 入网**：`boxd-l1`（ID `a7c0c745`，`nexus 0.6.11`，`systemd-user` `active`/`enabled`，`--transit-udp off`）已通过长码批准入网：
+  - `anchor`（`4259f76b`）：在线，直连 `195 ms`；`nexus exec anchor -- hostname` → `racknerd-1e8245e`。
+  - `tencent-vps`（`41c3d95f`）：在线，直连 `365 ms`；`hermes-wb`（`69e202f3`）：在线，中继 `54 ms`。
+  - 中继 `https://signal.bewith.link`：`当前活跃`；`gcp-tw-7de9.duckdns.org`：`可拨号`。
+- **服务发布与健康检查**：
+  - `nexus publish boxd-api --port 7420 --host 127.0.0.1 --proto http --env BOXD_API_URL=http://{addr}`
+  - `nexus service health-check boxd-api --http-path /v1/health` → 探测 **可用**（`0 ms`）。
+- **L1 systemd 常驻服务**：
+  - `rustfs.service`：`active` / `enabled`，仅绑 `172.16.0.1:9000`；`boxd-sccache` 桶策略已初始化（缺失 `GET` → `404`，恶意 `PUT` → `403`）。
+  - `boxd-server.service`：`active` / `enabled`，仅绑 `127.0.0.1:7420`（`BOXD_RUNTIME_MODE=firecracker`、`BOXD_STORAGE_BACKEND=btrfs`、`BOXD_ROOTFS_PATH=/var/lib/boxd/images/dev-full-v1.ext4`）。
+  - `BOXD_API_TOKEN` 与 `RUSTFS_SECRET_KEY` 均在 L1 `/etc/boxd/*.env`（`0600`）本地随机生成，未打印或入库。
+
+## 11. 当前组件与代码状态
 
 - **Firecracker CI 内核**：已直连下载 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB）并软链至 `/var/lib/boxd/kernels/vmlinux-fc-x86_64`。
 - **L1 `br-boxd-l2` 网桥隔离**：已配置 `172.16.0.1/24` + `boxd_l1_l2_guard`（阻断 L2↔L2 与 L2→L1 控制面，仅放行 `172.16.0.1:9000` 与 DNS/DHCP）。
-- **`nexus 0.6.11`**：已直连安装至 L1 `/usr/local/bin/nexus`（16 MB），待 join token。
 - **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **11/11 PASSED**，release 二进制已部署 L1。

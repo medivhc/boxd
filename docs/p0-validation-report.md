@@ -37,13 +37,15 @@
   - `POST /v1/vms/:id/restore`：原地回滚成功。
   - `DELETE /v1/vms/:id`（携带 `X-Confirm-Delete`）：卷文件已清理。
 
-## 5. `rustfs 1.1.0` + `sccache 0.21.0` S3 缓存实测（`Runtime-verified`）
+## 5. `rustfs 1.1.0` + `sccache 0.21.0` S3 防投毒与缓存实测（`Runtime-verified`）
 
 - 通过国内高速镜像 `docker.1ms.run/rustfs/rustfs:latest`（810 MB，50s 拉完）提取静态 `musl` 二进制部署至 L1 `/usr/local/bin/rustfs`（替代已返回 410 且体积过大的 MinIO AIStor 下载），L0 临时镜像已清理。
-- 实测结果（`boxd-sccache` 桶，SigV4）：
-  - **RW 编译**（`SCCACHE_S3_RW_MODE=READ_WRITE`）：冷 miss 写入成功，`Cache errors = 0`。
-  - **重启 `sccache` 后 RO 编译**（`SCCACHE_S3_RW_MODE=READ_ONLY`）：**`Cache hits rate = 100.00%`**，`Cache errors = 0`。
-- **待补验项**：`rustfs` 多用户 IAM 只读策略（含 `s3:ListBucket` + `s3:GetObject` 且 `PUT` 返回 `AccessDenied`）与 `medivhc/nexus-next` 全仓命中率。
+- **无 `mc` 依赖防投毒验证脚本**：[p0-task3-rustfs-iam-test.py](../scripts/p0-task3-rustfs-iam-test.py)（纯 Python 标准库 SigV4），实测结果：
+  - `PUT /boxd-sccache`：HTTP 200；`GET /minio/admin/v3/info`：HTTP 200；`PUT add-canned-policy boxd-sccache-ro`：HTTP 200；`PUT bucket read-only policy`（`s3:ListBucket` + `s3:GetObject`）：HTTP 204。
+  - **缺失对象检测**：匿名/只读 `GET /boxd-sccache/nonexistent-probe` → **HTTP 404**（不会误判为 403）。
+  - **防投毒阻断**：匿名/只读 `PUT /boxd-sccache/poison.txt` → **HTTP 403**。
+  - **RW → RO 真实编译命中**：RW 写入后重启 `sccache`，普通沙箱使用 `SCCACHE_S3_NO_CREDENTIALS=true` + `SCCACHE_S3_RW_MODE=READ_ONLY` → **`Cache hits rate = 100.00%`**，`Cache errors = 0`（连 RO Key 都无需注入 L2 沙箱！）。
+- **待补验项**：`medivhc/nexus-next` 全仓 Rust/NDK 命中率实测。
 
 ## 6. 上游依赖与代码状态
 

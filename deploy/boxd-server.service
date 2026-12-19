@@ -1,0 +1,17 @@
+[Unit]
+Description=boxd control plane server (loopback only)
+After=network.target local-fs.target var-lib-boxd-storage.mount
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=boxd
+Group=boxd
+EnvironmentFile=/etc/boxd/boxd.env
+ExecStart=/usr/local/bin/boxd-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

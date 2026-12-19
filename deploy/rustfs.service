@@ -1,0 +1,17 @@
+[Unit]
+Description=rustfs S3 cache server for sccache (L2 bridge only)
+After=network.target var-lib-boxd-storage.mount
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=boxd
+Group=boxd
+EnvironmentFile=/etc/boxd/rustfs.env
+ExecStart=/usr/local/bin/rustfs server /var/lib/boxd/storage/rustfs --address 172.16.0.1:9000
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

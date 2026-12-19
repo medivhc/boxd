@@ -1,0 +1,52 @@
+# `boxd` P0 验证与环境实测记录
+
+日期：2026-12-19 | 主机：`NU-SH-1217`（Ubuntu 20.04.6 LTS，16 vCPU / 15 GiB RAM / 321G 可用 NVMe）
+
+## 1. L0 → L1 隔离与国内网络实测（`Runtime-verified`）
+
+- **L1 规格（已缩配适配 15 GiB L0）**：`boxd-l1`（Ubuntu 24.04.6 Server，内核 `6.8.0-155-generic`），`8 vCPU` / `6144 MiB RAM` / `30G qcow2` 系统盘 + `120G` 稀疏 `raw` 数据盘（`cache=none, io=native` 兼容 Ubuntu 20.04 libvirt 6.0）。
+- **嵌套虚拟化确认**：`/dev/kvm` 存在，`vmx` flag 可见（16 核），`/dev/vhost-vsock` 可用。
+- **双栈防火墙 `boxd_l0_guard` 实测发现并修复 2 个穿透漏洞**：
+  1. 本机所在局域网使用 **`172.168.8.0/23`**（不在 RFC1918 `172.16.0.0/12` 内），已显式补充阻断 `172.168.0.0/16`。
+  2. 访问 L0 自身地址（如 `192.168.122.1`）走的是 `input` 链而非 `forward` 链，已新增 `input` 链仅放行 DHCP（UDP 67）、DNS（TCP/UDP 53）与 `established,related`，其余全 `drop`。
+- **修复后实测结果**：
+  - `172.168.8.1:80` / `172.168.9.202:80` / `192.168.55.1:80` / `192.168.122.1:80` / `192.168.133.1:22` / `169.254.169.254:80` / DoT `853` → **全部 BLOCKED OK**。
+  - 单点代理 `10.144.144.3:7897` 访问 GitHub API → **HTTP 200 (0.387s)**。
+  - 直连清华镜像站 → **HTTP 200 (0.202s)**。
+
+## 2. P0 任务 1：开源源码模式提炼（`Completed`）
+
+详见 [p0-task1-reference-notes.md](./p0-task1-reference-notes.md)（已核查 `trailofbits/coop`、`e2b-dev/runtime`、`perplexityai/SPACE` 指定 commit 的核心文件）。
+
+## 3. P0 任务 4：`btrfs reflink` vs `ZFS zvol` 实测（`Runtime-verified`）
+
+在 `boxd-l1` 内（基线：已用 `470 MiB`，可用 `5453 MiB`），基于 `8G` 稀疏环回镜像、`2G` ext4 基础盘（写入 256 MiB 随机数据）连续创建 **4 份 CoW 克隆**：
+
+| 后端 | 4 份克隆总耗时 | 平均每份 | L1 内存变化 | 结论 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`btrfs reflink`** | **273 ms** | ~68 ms | `+43 MiB`（可用 `5410 MiB`） | **推荐设为当前 15G L0 / 6G L1 主机默认后端**（零 ARC 内存争抢） |
+| **`ZFS zvol`** (`volblocksize=4K, lz4, sync=disabled`) | **123 ms** | ~31 ms | `+378 MiB`（可用 `5074 MiB`） | 克隆略快但内存占用约为 btrfs 的 **9 倍**，且 ZFS 提示 `volblocksize=4K < 16K` 建议值 |
+
+## 4. 真实 `boxd-server` + `btrfs` 专盘冒烟验证（`Runtime-verified`）
+
+- 已将 `boxd-l1` 的 `120G` 稀疏 `raw` 盘 `/dev/vdb` 格式化为 `btrfs`（`LABEL=boxd-data`），挂载至 `/var/lib/boxd/storage`（`noatime,compress=zstd:1,nofail`）并写入 `/etc/fstab`。
+- 编译部署 release 二进制（`boxd-server` 8.3 MB、`boxd-guest` 3.4 MB）至 L1 `/usr/local/bin/`，实测结果：
+  - `POST /v1/vms`：真实创建 `1.0G` ext4 基础盘。
+  - `POST /v1/vms/:id/snapshots`（`cp --reflink=always`）：**`16 ms`**。
+  - `POST /v1/vms/:id/fork`（2 份子卷）：**`26 ms`**（~13 ms/份）。
+  - `POST /v1/vms/:id/restore`：原地回滚成功。
+  - `DELETE /v1/vms/:id`（携带 `X-Confirm-Delete`）：卷文件已清理。
+
+## 5. `rustfs 1.1.0` + `sccache 0.21.0` S3 缓存实测（`Runtime-verified`）
+
+- 通过国内高速镜像 `docker.1ms.run/rustfs/rustfs:latest`（810 MB，50s 拉完）提取静态 `musl` 二进制部署至 L1 `/usr/local/bin/rustfs`（替代已返回 410 且体积过大的 MinIO AIStor 下载），L0 临时镜像已清理。
+- 实测结果（`boxd-sccache` 桶，SigV4）：
+  - **RW 编译**（`SCCACHE_S3_RW_MODE=READ_WRITE`）：冷 miss 写入成功，`Cache errors = 0`。
+  - **重启 `sccache` 后 RO 编译**（`SCCACHE_S3_RW_MODE=READ_ONLY`）：**`Cache hits rate = 100.00%`**，`Cache errors = 0`。
+- **待补验项**：`rustfs` 多用户 IAM 只读策略（含 `s3:ListBucket` + `s3:GetObject` 且 `PUT` 返回 `AccessDenied`）与 `medivhc/nexus-next` 全仓命中率。
+
+## 6. 上游依赖与代码状态
+
+- **Firecracker CI 内核前缀变更**：`v1.19` S3 前缀未命中，最新可用为 `firecracker-ci/v1.15/x86_64/vmlinux-6.1.155`（42.2 MB，下载中）；[p0-task2-fc-smoke.sh](../scripts/p0-task2-fc-smoke.sh) 已使用清华源 `busybox-static` 64M 自制 smoke rootfs。
+- **`nexus 0.6.11`**：已直连安装至 L1 `/usr/local/bin/nexus`（16 MB），待 join token。
+- **`boxd` Rust Workspace**：6 个 crate 全部零警告编译通过，单元 + 集成测试 **9/9 PASSED**。

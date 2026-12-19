@@ -1,0 +1,41 @@
+[project]
+id = "medivhc-nexus-next"
+repo_url = "https://github.com/medivhc/nexus-next"
+default_branch = "main"
+workdir = "/data/workspace"
+
+[runtime]
+# Scaled for 15 GiB RAM L0 (6 GiB L1); bump default_mem_mib to 8192 on 32G+ hosts.
+default_vcpus = 4
+default_mem_mib = 2048
+isolated_network_namespace = true
+
+[fingerprint]
+lockfiles = [
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "web/package-lock.json",
+    "apps/nexus-management/package-lock.json",
+    "android/build.gradle",
+]
+
+[cache]
+sccache_namespace = "medivhc-nexus-next"
+shared_artifact_paths = ["target/clash-rs", "android/app/build/outputs"]
+
+[[warmup.steps]]
+name = "native-clippy-and-tests"
+cmd = "CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --all-targets -- -D warnings && CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --workspace --no-run"
+
+[[warmup.steps]]
+name = "wasm-check"
+cmd = "cargo check -p nexus-web --target wasm32-unknown-unknown"
+
+[[warmup.steps]]
+name = "android-heavy-deps"
+cmd = "bash tools/build-clash-rs.sh && cargo ndk -t arm64-v8a check -p nexus-android"
+
+[verify]
+lint_cmd = "python3 tools/check.py && cargo clippy --all-targets -- -D warnings"
+selective_plan_cmd = "python3 tools/ci_plan.py"
+test_cmd = "cargo nextest run --profile agent"

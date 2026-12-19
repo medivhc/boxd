@@ -1,0 +1,533 @@
+use anyhow::{Context, Result};
+use boxd_domain::vm::{VmRecord, VmState};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
+use thiserror::Error;
+
+const MAX_EXEC_LOG_BYTES: usize = 64 * 1024;
+const MAX_EXEC_LOGS_PER_VM: i64 = 200;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("idempotency key conflict")]
+    IdempotencyConflict,
+    #[error("operation conflict on resource")]
+    OperationConflict,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecLogRecord {
+    pub id: i64,
+    pub vm_id: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub id: String,
+    pub vm_or_project_id: String,
+    pub name: String,
+    pub backend: String,
+    pub handle_path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationRecord {
+    pub id: String,
+    pub idempotency_key: Option<String>,
+    pub request_hash: String,
+    pub resource_id: String,
+    pub kind: String,
+    pub status: String,
+    pub result_json: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct BoxdStore {
+    pool: SqlitePool,
+}
+
+impl BoxdStore {
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect(database_url)
+            .await
+            .with_context(|| format!("failed to open sqlite db: {database_url}"))?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn migrate(&self) -> Result<()> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                repo_url TEXT NOT NULL,
+                spec_toml TEXT NOT NULL,
+                last_fingerprint TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vms (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                project_id TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                state TEXT NOT NULL,
+                fork_of TEXT,
+                vcpus INTEGER NOT NULL,
+                mem_mib INTEGER NOT NULL,
+                volume_path TEXT,
+                last_active_at TEXT NOT NULL,
+                last_started_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id TEXT PRIMARY KEY,
+                vm_or_project_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                handle_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS operations (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                request_hash TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS exec_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vm_id TEXT NOT NULL,
+                command TEXT NOT NULL,
+                exit_code INTEGER NOT NULL,
+                stdout TEXT NOT NULL,
+                stderr TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_exec_logs_vm ON exec_logs(vm_id, id DESC);
+            CREATE TABLE IF NOT EXISTS activity_leases (
+                vm_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                PRIMARY KEY (vm_id, task_id)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_project(&self, id: &str, repo_url: &str, spec_toml: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO projects (id, repo_url, spec_toml, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                repo_url = excluded.repo_url,
+                spec_toml = excluded.spec_toml,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(repo_url)
+        .bind(spec_toml)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_project_toml(&self, id: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT spec_toml FROM projects WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get("spec_toml")))
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let rows = sqlx::query("SELECT id, repo_url, last_fingerprint FROM projects ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("repo_url"), r.get("last_fingerprint")))
+            .collect())
+    }
+
+    pub async fn insert_vm(&self, vm: &VmRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO vms (
+                id, name, project_id, branch, state, fork_of,
+                vcpus, mem_mib, volume_path, last_active_at, last_started_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+        )
+        .bind(&vm.id)
+        .bind(&vm.name)
+        .bind(&vm.project_id)
+        .bind(&vm.branch)
+        .bind(vm.state.as_str())
+        .bind(&vm.fork_of)
+        .bind(i64::from(vm.vcpus))
+        .bind(i64::from(vm.mem_mib))
+        .bind(&vm.volume_path)
+        .bind(vm.last_active_at.to_rfc3339())
+        .bind(vm.last_started_at.to_rfc3339())
+        .bind(vm.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_vm(&self, id_or_name: &str) -> Result<Option<VmRecord>> {
+        let row = sqlx::query("SELECT * FROM vms WHERE id = ?1 OR name = ?1")
+            .bind(id_or_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(row_to_vm))
+    }
+
+    pub async fn list_vms(&self) -> Result<Vec<VmRecord>> {
+        let rows = sqlx::query("SELECT * FROM vms WHERE state != 'deleted' ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(row_to_vm).collect())
+    }
+
+    pub async fn update_vm_state(&self, id: &str, state: VmState, touch_started: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        if touch_started {
+            sqlx::query("UPDATE vms SET state = ?1, last_active_at = ?2, last_started_at = ?2 WHERE id = ?3")
+                .bind(state.as_str())
+                .bind(&now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("UPDATE vms SET state = ?1, last_active_at = ?2 WHERE id = ?3")
+                .bind(state.as_str())
+                .bind(&now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_vm_volume(&self, id: &str, volume_path: &str) -> Result<()> {
+        sqlx::query("UPDATE vms SET volume_path = ?1 WHERE id = ?2")
+            .bind(volume_path)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn insert_snapshot(&self, snap: &SnapshotRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO snapshots (id, vm_or_project_id, name, backend, handle_path, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+        )
+        .bind(&snap.id)
+        .bind(&snap.vm_or_project_id)
+        .bind(&snap.name)
+        .bind(&snap.backend)
+        .bind(&snap.handle_path)
+        .bind(snap.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_latest_snapshot(&self, vm_or_project_id: &str) -> Result<Option<SnapshotRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM snapshots WHERE vm_or_project_id = ?1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(vm_or_project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| SnapshotRecord {
+            id: r.get("id"),
+            vm_or_project_id: r.get("vm_or_project_id"),
+            name: r.get("name"),
+            backend: r.get("backend"),
+            handle_path: r.get("handle_path"),
+            created_at: parse_ts(r.get("created_at")),
+        }))
+    }
+
+    pub async fn get_snapshot_by_name(&self, vm_or_project_id: &str, name: &str) -> Result<Option<SnapshotRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM snapshots WHERE vm_or_project_id = ?1 AND name = ?2 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(vm_or_project_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| SnapshotRecord {
+            id: r.get("id"),
+            vm_or_project_id: r.get("vm_or_project_id"),
+            name: r.get("name"),
+            backend: r.get("backend"),
+            handle_path: r.get("handle_path"),
+            created_at: parse_ts(r.get("created_at")),
+        }))
+    }
+
+    pub async fn list_snapshots(&self, vm_or_project_id: &str) -> Result<Vec<SnapshotRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM snapshots WHERE vm_or_project_id = ?1 ORDER BY created_at DESC",
+        )
+        .bind(vm_or_project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SnapshotRecord {
+                id: r.get("id"),
+                vm_or_project_id: r.get("vm_or_project_id"),
+                name: r.get("name"),
+                backend: r.get("backend"),
+                handle_path: r.get("handle_path"),
+                created_at: parse_ts(r.get("created_at")),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_activity_lease(&self, vm_id: &str, task_id: &str, ttl_seconds: i64) -> Result<DateTime<Utc>> {
+        let clamped = ttl_seconds.clamp(30, 3600);
+        let expires = Utc::now() + ChronoDuration::seconds(clamped);
+        sqlx::query(
+            r#"
+            INSERT INTO activity_leases (vm_id, task_id, expires_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(vm_id, task_id) DO UPDATE SET expires_at = excluded.expires_at
+            "#,
+        )
+        .bind(vm_id)
+        .bind(task_id)
+        .bind(expires.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(expires)
+    }
+
+    /// Checks 7-day idempotency key; returns existing operation if matching hash,
+    /// or `StoreError::IdempotencyConflict` if the same key is reused with different parameters.
+    pub async fn find_idempotent_operation(
+        &self,
+        key: &str,
+        request_hash: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM operations WHERE idempotency_key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Other(e.into()))?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let created_at = parse_ts(r.get::<String, _>("created_at"));
+        if Utc::now().signed_duration_since(created_at) > ChronoDuration::days(7) {
+            return Ok(None);
+        }
+        let stored_hash: String = r.get("request_hash");
+        if stored_hash != request_hash {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        Ok(Some(OperationRecord {
+            id: r.get("id"),
+            idempotency_key: r.get("idempotency_key"),
+            request_hash: stored_hash,
+            resource_id: r.get("resource_id"),
+            kind: r.get("kind"),
+            status: r.get("status"),
+            result_json: r.get("result_json"),
+            created_at,
+        }))
+    }
+
+    pub async fn insert_operation(&self, op: &OperationRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO operations (
+                id, idempotency_key, request_hash, resource_id, kind, status, result_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind(&op.id)
+        .bind(&op.idempotency_key)
+        .bind(&op.request_hash)
+        .bind(&op.resource_id)
+        .bind(&op.kind)
+        .bind(&op.status)
+        .bind(&op.result_json)
+        .bind(op.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persists an exec log capped at 64 KiB stdout/stderr and retains only the latest 200 entries per VM.
+    pub async fn record_exec_log(
+        &self,
+        vm_id: &str,
+        command: &str,
+        exit_code: i32,
+        stdout: &str,
+        stderr: &str,
+        duration_ms: i64,
+    ) -> Result<i64> {
+        let out_cap = truncate_utf8(stdout, MAX_EXEC_LOG_BYTES);
+        let err_cap = truncate_utf8(stderr, MAX_EXEC_LOG_BYTES);
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO exec_logs (vm_id, command, exit_code, stdout, stderr, duration_ms, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+        )
+        .bind(vm_id)
+        .bind(command)
+        .bind(exit_code)
+        .bind(out_cap)
+        .bind(err_cap)
+        .bind(duration_ms)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM exec_logs
+            WHERE vm_id = ?1 AND id NOT IN (
+                SELECT id FROM exec_logs WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2
+            )
+            "#,
+        )
+        .bind(vm_id)
+        .bind(MAX_EXEC_LOGS_PER_VM)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn list_exec_logs(&self, vm_id: &str, limit: i64) -> Result<Vec<ExecLogRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM exec_logs WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(vm_id)
+        .bind(limit.clamp(1, MAX_EXEC_LOGS_PER_VM))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ExecLogRecord {
+                id: r.get("id"),
+                vm_id: r.get("vm_id"),
+                command: r.get("command"),
+                exit_code: r.get("exit_code"),
+                stdout: r.get("stdout"),
+                stderr: r.get("stderr"),
+                duration_ms: r.get("duration_ms"),
+                created_at: parse_ts(r.get("created_at")),
+            })
+            .collect())
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_ts(raw: String) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
+    VmRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        project_id: r.get("project_id"),
+        branch: r.get("branch"),
+        state: VmState::from_db(&r.get::<String, _>("state")),
+        fork_of: r.get("fork_of"),
+        vcpus: r.get::<i64, _>("vcpus") as u32,
+        mem_mib: r.get::<i64, _>("mem_mib") as u32,
+        volume_path: r.get("volume_path"),
+        last_active_at: parse_ts(r.get("last_active_at")),
+        last_started_at: parse_ts(r.get("last_started_at")),
+        created_at: parse_ts(r.get("created_at")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retains_max_200_exec_logs_and_checks_idempotency() {
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        for i in 0..205 {
+            store
+                .record_exec_log("vm-1", &format!("echo {i}"), 0, "ok", "", 5)
+                .await
+                .unwrap();
+        }
+        let logs = store.list_exec_logs("vm-1", 300).await.unwrap();
+        assert_eq!(logs.len(), 200);
+        assert_eq!(logs[0].command, "echo 204");
+
+        let op = OperationRecord {
+            id: "op-1".into(),
+            idempotency_key: Some("k-1".into()),
+            request_hash: "h-1".into(),
+            resource_id: "vm-1".into(),
+            kind: "create".into(),
+            status: "accepted".into(),
+            result_json: None,
+            created_at: Utc::now(),
+        };
+        store.insert_operation(&op).await.unwrap();
+        assert!(store.find_idempotent_operation("k-1", "h-1").await.unwrap().is_some());
+        assert!(matches!(
+            store.find_idempotent_operation("k-1", "h-different").await,
+            Err(StoreError::IdempotencyConflict)
+        ));
+    }
+}

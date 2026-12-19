@@ -1,0 +1,69 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Context;
+use boxd_api::{AppState, build_router};
+use boxd_domain::scheduler::{BuildSemaphore, SchedulerPolicy};
+use boxd_foundation::storage::{BtrfsReflinkBackend, CoWBackend, LocalCopyMockBackend, ZfsZvolBackend};
+use boxd_store::BoxdStore;
+use tokio::sync::broadcast;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    // Per security boundary in 02-infrastructure-and-security.md:
+    // control plane binds strictly to loopback by default.
+    let bind_addr: SocketAddr = std::env::var("BOXD_BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:7420".to_string())
+        .parse()
+        .context("invalid BOXD_BIND_ADDR")?;
+
+    let db_url = std::env::var("BOXD_DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite:///var/lib/boxd/boxd.db?mode=rwc".to_string());
+    let data_root = std::env::var("BOXD_DATA_ROOT").unwrap_or_else(|_| "/var/lib/boxd/storage".to_string());
+    let storage_mode = std::env::var("BOXD_STORAGE_BACKEND").unwrap_or_else(|_| "btrfs".to_string());
+
+    // Single static Bearer token (per user decision #11).
+    let auth_token = std::env::var("BOXD_API_TOKEN")
+        .context("BOXD_API_TOKEN must be set (single static bearer token)")?;
+
+    let storage: Arc<dyn CoWBackend> = match storage_mode.as_str() {
+        "btrfs" => Arc::new(BtrfsReflinkBackend::new(&data_root)),
+        "zfs" => {
+            let pool = std::env::var("BOXD_ZFS_POOL").unwrap_or_else(|_| "boxdpool".to_string());
+            Arc::new(ZfsZvolBackend::new(pool, "boxd"))
+        }
+        "mock" => Arc::new(LocalCopyMockBackend::new(&data_root)),
+        other => anyhow::bail!("unsupported BOXD_STORAGE_BACKEND: {other}"),
+    };
+
+    let store = BoxdStore::connect(&db_url).await?;
+    let policy = SchedulerPolicy::default();
+    let build_sem = BuildSemaphore::new(policy.max_concurrent_builds);
+    let (events, _) = broadcast::channel(256);
+
+    let app = build_router(AppState {
+        store,
+        storage,
+        policy,
+        build_sem,
+        auth_token,
+        events,
+    });
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    tracing::info!("boxd-server listening on http://{bind_addr} (storage={storage_mode})");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("received ctrl-c, shutting down boxd-server");
+}

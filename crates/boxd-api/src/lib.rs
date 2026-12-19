@@ -1,0 +1,940 @@
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post, put},
+};
+use boxd_domain::{
+    project::ProjectSpec,
+    scheduler::{BuildSemaphore, SchedulerPolicy},
+    vm::{VmRecord, VmState},
+};
+use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
+use boxd_store::{BoxdStore, OperationRecord, SnapshotRecord, StoreError};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: BoxdStore,
+    pub storage: Arc<dyn CoWBackend>,
+    pub policy: SchedulerPolicy,
+    pub build_sem: BuildSemaphore,
+    pub auth_token: String,
+    pub events: broadcast::Sender<Value>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/v1/projects", get(list_projects).post(upsert_project))
+        .route("/v1/projects/:id/warmup", post(warmup_project))
+        .route("/v1/vms", get(list_vms).post(create_vm))
+        .route("/v1/vms/:id", get(get_vm).delete(delete_vm))
+        .route("/v1/vms/:id/snapshots", get(list_vm_snapshots).post(create_vm_snapshot))
+        .route("/v1/vms/:id/fork", post(fork_vm))
+        .route("/v1/vms/:id/restore", post(restore_vm))
+        .route("/v1/vms/:id/suspend", post(suspend_vm))
+        .route("/v1/vms/:id/resume", post(resume_vm))
+        .route("/v1/vms/:id/exec", post(exec_vm))
+        .route("/v1/vms/:id/logs", get(list_vm_logs))
+        .route("/v1/vms/:id/activity-leases/:task_id", put(upsert_lease))
+        .route("/v1/events/stream", get(events_stream))
+        .route("/mcp", post(mcp_handler).get(mcp_method_not_allowed))
+        .route_layer(middleware::from_fn_with_state(state.clone(), bearer_auth));
+
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/ui", get(ui_page))
+        .merge(protected)
+        .with_state(state)
+}
+
+async fn bearer_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let headers = req.headers();
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
+
+    match token {
+        Some(t) if constant_time_eq(t.as_bytes(), state.auth_token.as_bytes()) => {
+            Ok(next.run(req).await)
+        }
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn request_hash(payload: &str) -> String {
+    hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+fn emit_event(state: &AppState, kind: &str, data: Value) {
+    let _ = state.events.send(json!({
+        "kind": kind,
+        "ts": Utc::now().to_rfc3339(),
+        "data": data,
+    }));
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "storage_backend": format!("{:?}", state.storage.kind()),
+        "build_slots_available": state.build_sem.available(),
+        "build_slots_capacity": state.build_sem.capacity(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpsertProjectRequest {
+    spec_toml: String,
+}
+
+async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
+    let rows = state
+        .store
+        .list_projects()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, repo_url, fp)| json!({ "id": id, "repo_url": repo_url, "last_fingerprint": fp }))
+        .collect();
+    Ok(Json(json!({ "projects": items })))
+}
+
+async fn upsert_project(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertProjectRequest>,
+) -> impl IntoResponse {
+    let spec = match ProjectSpec::from_toml_str(&req.spec_toml) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    };
+    if let Err(e) = state
+        .store
+        .upsert_project(&spec.project.id, &spec.project.repo_url, &req.spec_toml)
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        );
+    }
+    emit_event(&state, "project_updated", json!({ "id": spec.project.id }));
+    (
+        StatusCode::OK,
+        Json(json!({ "id": spec.project.id, "repo_url": spec.project.repo_url })),
+    )
+}
+
+async fn warmup_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let existing = match state.store.get_project_toml(&id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "project not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let op_id = format!("op-{}", Uuid::new_v4().simple());
+    let op = OperationRecord {
+        id: op_id.clone(),
+        idempotency_key: None,
+        request_hash: request_hash(&existing),
+        resource_id: id.clone(),
+        kind: "warmup".into(),
+        status: "accepted".into(),
+        result_json: None,
+        created_at: Utc::now(),
+    };
+    if let Err(e) = state.store.insert_operation(&op).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+    emit_event(&state, "warmup_accepted", json!({ "project_id": id, "operation_id": op_id }));
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "operationId": op_id, "projectId": id, "status": "accepted" })),
+    )
+}
+
+#[derive(Deserialize, Serialize)]
+struct CreateVmRequest {
+    project_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_branch")]
+    branch: String,
+    #[serde(default = "default_vcpus")]
+    vcpus: u32,
+    #[serde(default = "default_mem_mib")]
+    mem_mib: u32,
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+fn default_vcpus() -> u32 {
+    4
+}
+fn default_mem_mib() -> u32 {
+    2048
+}
+
+async fn list_vms(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
+    let vms = state
+        .store
+        .list_vms()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let now = Utc::now();
+    let items: Vec<Value> = vms
+        .into_iter()
+        .map(|vm| {
+            let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
+            json!({
+                "vm": vm,
+                "remaining_cooldown_secs": cooldown,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "vms": items })))
+}
+
+async fn get_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.get_vm(&id).await {
+        Ok(Some(vm)) => (StatusCode::OK, Json(json!(vm))),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn provision_vm_record(
+    state: &AppState,
+    req: &CreateVmRequest,
+    idem_key: Option<String>,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let raw_payload = serde_json::to_string(req).unwrap_or_default();
+    let req_hash = request_hash(&raw_payload);
+
+    if let Some(ref key) = idem_key {
+        match state.store.find_idempotent_operation(key, &req_hash).await {
+            Ok(Some(existing)) => {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    json!({
+                        "operationId": existing.id,
+                        "vmId": existing.resource_id,
+                        "idempotentReplay": true
+                    }),
+                ));
+            }
+            Err(StoreError::IdempotencyConflict) => {
+                return Err((StatusCode::CONFLICT, json!({ "error": "idempotency_conflict" })));
+            }
+            Err(e) => {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+            }
+            Ok(None) => {}
+        }
+    }
+
+    let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let name = req.name.clone().unwrap_or_else(|| vm_id.clone());
+
+    // Provision a real CoW volume via configured CoWBackend (cloning latest project snapshot if available).
+    let vol_handle = match state.store.get_latest_snapshot(&req.project_id).await {
+        Ok(Some(snap)) => {
+            let sh = SnapshotHandle {
+                name: snap.name,
+                path: PathBuf::from(snap.handle_path),
+                kind: state.storage.kind(),
+            };
+            state
+                .storage
+                .clone_from_snapshot(&sh, &vm_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+        }
+        _ => state
+            .storage
+            .create_base_volume(&vm_id, 1)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
+    };
+
+    let now = Utc::now();
+    let vm = VmRecord {
+        id: vm_id.clone(),
+        name: name.clone(),
+        project_id: req.project_id.clone(),
+        branch: req.branch.clone(),
+        state: VmState::Running,
+        fork_of: None,
+        vcpus: req.vcpus,
+        mem_mib: req.mem_mib,
+        volume_path: Some(vol_handle.path.to_string_lossy().to_string()),
+        last_active_at: now,
+        last_started_at: now,
+        created_at: now,
+    };
+    if let Err(e) = state.store.insert_vm(&vm).await {
+        let _ = state.storage.destroy(&vol_handle).await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+    }
+    let op_id = format!("op-{}", Uuid::new_v4().simple());
+    let op = OperationRecord {
+        id: op_id.clone(),
+        idempotency_key: idem_key,
+        request_hash: req_hash,
+        resource_id: vm_id.clone(),
+        kind: "create_vm".into(),
+        status: "accepted".into(),
+        result_json: None,
+        created_at: now,
+    };
+    let _ = state.store.insert_operation(&op).await;
+    emit_event(state, "vm_created", json!({ "vm_id": vm_id, "name": name }));
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({
+            "operationId": op_id,
+            "vmId": vm_id,
+            "state": "running",
+            "volumePath": vm.volume_path
+        }),
+    ))
+}
+
+async fn create_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateVmRequest>,
+) -> impl IntoResponse {
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match provision_vm_record(&state, &req, idem_key).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+#[derive(Deserialize)]
+struct SnapshotRequest {
+    name: String,
+}
+
+async fn list_vm_snapshots(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.list_snapshots(&id).await {
+        Ok(items) => (StatusCode::OK, Json(json!({ "snapshots": items }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn create_vm_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SnapshotRequest>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let Some(vol_path) = vm.volume_path.clone() else {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "vm has no attached volume" })));
+    };
+    let vol = VolumeHandle {
+        id: vm.id.clone(),
+        path: PathBuf::from(vol_path),
+        kind: state.storage.kind(),
+    };
+    let snap_tag = format!("{}-{}", vm.id, req.name);
+    let snap_handle = match state.storage.snapshot(&vol, &snap_tag).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let rec = SnapshotRecord {
+        id: format!("snap-{}", &Uuid::new_v4().simple().to_string()[..10]),
+        vm_or_project_id: vm.id.clone(),
+        name: req.name.clone(),
+        backend: format!("{:?}", state.storage.kind()),
+        handle_path: snap_handle.path.to_string_lossy().to_string(),
+        created_at: Utc::now(),
+    };
+    if let Err(e) = state.store.insert_snapshot(&rec).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+    emit_event(&state, "vm_snapshot_created", json!({ "vm_id": vm.id, "snapshot": req.name }));
+    (StatusCode::CREATED, Json(json!(rec)))
+}
+
+#[derive(Deserialize)]
+struct ForkRequest {
+    #[serde(default = "default_fork_count")]
+    count: usize,
+}
+fn default_fork_count() -> usize {
+    1
+}
+
+async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    if count == 0 || count > 5 {
+        return Err((StatusCode::BAD_REQUEST, json!({ "error": "fork count must be between 1 and 5" })));
+    }
+    let src = match state.store.get_vm(id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "source vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    let src_snap = if let Some(ref vol_path) = src.volume_path {
+        let vol = VolumeHandle {
+            id: src.id.clone(),
+            path: PathBuf::from(vol_path),
+            kind: state.storage.kind(),
+        };
+        let tag = format!("fork-{}-{}", src.id, &Uuid::new_v4().simple().to_string()[..8]);
+        Some(
+            state
+                .storage
+                .snapshot(&vol, &tag)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
+        )
+    } else {
+        None
+    };
+
+    let mut created = Vec::new();
+    let now = Utc::now();
+    for _ in 0..count {
+        let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let child_vol = if let Some(ref sh) = src_snap {
+            Some(
+                state
+                    .storage
+                    .clone_from_snapshot(sh, &vm_id)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+                    .path
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let child = VmRecord {
+            id: vm_id.clone(),
+            name: vm_id.clone(),
+            project_id: src.project_id.clone(),
+            branch: src.branch.clone(),
+            state: VmState::Running,
+            fork_of: Some(src.id.clone()),
+            vcpus: src.vcpus,
+            mem_mib: src.mem_mib,
+            volume_path: child_vol,
+            last_active_at: now,
+            last_started_at: now,
+            created_at: now,
+        };
+        if state.store.insert_vm(&child).await.is_ok() {
+            created.push(vm_id);
+        }
+    }
+    emit_event(state, "vm_forked", json!({ "source": src.id, "children": created }));
+    Ok((StatusCode::ACCEPTED, json!({ "source": src.id, "forked": created })))
+}
+
+async fn fork_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ForkRequest>,
+) -> impl IntoResponse {
+    match fork_vm_impl(&state, &id, req.count).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RestoreRequest {
+    #[serde(default)]
+    snapshot_name: Option<String>,
+}
+
+async fn restore_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RestoreRequest>>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let snap = match req.snapshot_name {
+        Some(ref name) => state.store.get_snapshot_by_name(&vm.id, name).await,
+        None => state.store.get_latest_snapshot(&vm.id).await,
+    };
+    if let (Ok(Some(s)), Some(vp)) = (snap, vm.volume_path.clone()) {
+        let vol = VolumeHandle {
+            id: vm.id.clone(),
+            path: PathBuf::from(vp),
+            kind: state.storage.kind(),
+        };
+        let sh = SnapshotHandle {
+            name: s.name.clone(),
+            path: PathBuf::from(s.handle_path),
+            kind: state.storage.kind(),
+        };
+        if let Err(e) = state.storage.rollback(&vol, &sh).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+        }
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
+    emit_event(&state, "vm_restored", json!({ "vm_id": vm.id }));
+    (StatusCode::ACCEPTED, Json(json!({ "vmId": vm.id, "status": "restored" })))
+}
+
+async fn suspend_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let _ = state.store.update_vm_state(&vm.id, VmState::Stopped, false).await;
+    emit_event(&state, "vm_suspended", json!({ "vm_id": vm.id, "state": "stopped" }));
+    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "stopped" })))
+}
+
+async fn resume_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
+    emit_event(&state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running" }));
+    (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "running" })))
+}
+
+async fn delete_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let vm = match state.store.get_vm(&id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    let confirm = headers
+        .get("x-confirm-delete")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if confirm != vm.id && confirm != vm.name {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "delete_confirmation_required",
+                "hint": "Set header X-Confirm-Delete to the VM id or name"
+            })),
+        );
+    }
+    if let Some(ref vp) = vm.volume_path {
+        let vol = VolumeHandle {
+            id: vm.id.clone(),
+            path: PathBuf::from(vp),
+            kind: state.storage.kind(),
+        };
+        let _ = state.storage.destroy(&vol).await;
+    }
+    let _ = state.store.update_vm_state(&vm.id, VmState::Deleted, false).await;
+    emit_event(&state, "vm_deleted", json!({ "vm_id": vm.id }));
+    (StatusCode::OK, Json(json!({ "deleted": vm.id })))
+}
+
+#[derive(Deserialize)]
+struct ExecRequest {
+    cmd: String,
+    #[serde(default)]
+    is_build: bool,
+}
+
+async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    let _permit = if is_build {
+        Some(state.build_sem.acquire().await)
+    } else {
+        None
+    };
+    let stdout = format!("[queued] guest exec on {} (vol={:?}): {}", vm.id, vm.volume_path, cmd);
+    let log_id = state
+        .store
+        .record_exec_log(&vm.id, cmd, 0, &stdout, "", 1)
+        .await
+        .unwrap_or(0);
+    emit_event(state, "vm_exec", json!({ "vm_id": vm.id, "log_id": log_id, "cmd": cmd }));
+    Ok((
+        StatusCode::OK,
+        json!({ "vmId": vm.id, "logId": log_id, "exitCode": 0, "stdout": stdout, "stderr": "" }),
+    ))
+}
+
+async fn exec_vm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecRequest>,
+) -> impl IntoResponse {
+    match exec_vm_impl(&state, &id, &req.cmd, req.is_build).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    #[serde(default = "default_logs_limit")]
+    limit: i64,
+}
+fn default_logs_limit() -> i64 {
+    50
+}
+
+async fn list_vm_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    match state.store.list_exec_logs(&id, q.limit).await {
+        Ok(logs) => (StatusCode::OK, Json(json!({ "logs": logs }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct LeaseRequest {
+    ttl_seconds: i64,
+}
+
+async fn upsert_lease(
+    State(state): State<AppState>,
+    Path((id, task_id)): Path<(String, String)>,
+    Json(req): Json<LeaseRequest>,
+) -> impl IntoResponse {
+    match state.store.upsert_activity_lease(&id, &task_id, req.ttl_seconds).await {
+        Ok(expires) => (
+            StatusCode::OK,
+            Json(json!({ "vmId": id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn events_stream(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(val) => Some(Ok(Event::default().data(val.to_string()))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn mcp_method_not_allowed() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcRequest>) -> Json<Value> {
+    let id = req.id.unwrap_or(Value::Null);
+    match req.method.as_str() {
+        "initialize" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": { "name": "boxd", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "tools": {} }
+            }
+        })),
+        "tools/list" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    { "name": "project_warmup", "description": "Trigger incremental project dependency warmup" },
+                    { "name": "sandbox_acquire", "description": "Acquire an isolated L2 MicroVM sandbox" },
+                    { "name": "sandbox_fork", "description": "Fork 1-5 sandboxes via host CoW cold boot" },
+                    { "name": "sandbox_exec", "description": "Execute a command inside a sandbox" },
+                    { "name": "sandbox_snapshot", "description": "Create a named CoW snapshot" },
+                    { "name": "sandbox_rollback", "description": "Roll back a sandbox in place" },
+                    { "name": "sandbox_suspend", "description": "Suspend a sandbox" },
+                    { "name": "sandbox_resume", "description": "Resume a sandbox" },
+                    { "name": "sandbox_delete", "description": "Delete a sandbox (requires name confirmation)" },
+                    { "name": "project_fast_check", "description": "Run declared lint/check command with build queue semaphore" },
+                    { "name": "project_fast_test", "description": "Run declared test command with build queue semaphore" }
+                ]
+            }
+        })),
+        "tools/call" => {
+            let tool = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let res = match tool {
+                "sandbox_acquire" => {
+                    let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
+                    let branch = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+                    provision_vm_record(&state, &CreateVmRequest {
+                        project_id,
+                        name: args.get("name").and_then(|v| v.as_str()).map(String::from),
+                        branch,
+                        vcpus: 4,
+                        mem_mib: 2048,
+                    }, None).await
+                }
+                "sandbox_fork" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    fork_vm_impl(&state, vm_id, count).await
+                }
+                "sandbox_exec" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                    exec_vm_impl(&state, vm_id, cmd, is_build).await
+                }
+                other => {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("tool not wired yet: {other}") }
+                    }));
+                }
+            };
+            match res {
+                Ok((_, payload)) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                })),
+                Err((code, payload)) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": code.as_u16() as i32, "message": payload.to_string() }
+                })),
+            }
+        }
+        other => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not implemented: {other}") }
+        })),
+    }
+}
+
+async fn ui_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>boxd 控制台</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; background: #0f1115; color: #e6edf3; }
+    .bar { display: flex; gap: 16px; padding: 12px 16px; background: #161b22; border-radius: 10px; border: 1px solid #30363d; margin-bottom: 20px; }
+    .card { padding: 14px 16px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; margin-bottom: 12px; }
+    input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; }
+    button { background: #238636; color: white; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+    pre { background: #0d1117; padding: 10px; border-radius: 8px; overflow: auto; max-height: 280px; }
+  </style>
+</head>
+<body>
+  <h2>boxd 私有沙箱控制台</h2>
+  <div class="bar">
+    <span>状态: <strong id="status">loading...</strong></span>
+    <span>存储: <strong id="storage">-</strong></span>
+    <span>编译槽位: <strong id="slots">-</strong></span>
+  </div>
+  <div class="card">
+    <input id="token" type="password" placeholder="Bearer Token" />
+    <button onclick="loadVms()">刷新 VM 列表</button>
+  </div>
+  <pre id="out">输入 Token 后点击刷新查看 VM 与实时事件。</pre>
+  <script>
+    fetch('/v1/health').then(r => r.json()).then(d => {
+      document.getElementById('status').textContent = d.status;
+      document.getElementById('storage').textContent = d.storage_backend;
+      document.getElementById('slots').textContent = `${d.build_slots_available}/${d.build_slots_capacity}`;
+    });
+    async function loadVms() {
+      const tok = document.getElementById('token').value;
+      const res = await fetch('/v1/vms', { headers: { Authorization: `Bearer ${tok}` } });
+      document.getElementById('out').textContent = JSON.stringify(await res.json(), null, 2);
+    }
+  </script>
+</body>
+</html>"#,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxd_foundation::storage::LocalCopyMockBackend;
+
+    async fn spawn_test_server() -> (String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("boxd-api-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        let storage = Arc::new(LocalCopyMockBackend::new(&dir));
+        let policy = SchedulerPolicy::default();
+        let build_sem = BuildSemaphore::new(2);
+        let (events, _) = broadcast::channel(64);
+        let app = build_router(AppState {
+            store,
+            storage,
+            policy,
+            build_sem,
+            auth_token: "test-secret".into(),
+            events,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), dir)
+    }
+
+    async fn raw_http(base: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host_port = base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (code, resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn full_vm_lifecycle_auth_idempotency_and_mcp() {
+        let (base, dir) = spawn_test_server().await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        // 1. Unauthorized rejected
+        let (code, _) = raw_http(&base, "GET", "/v1/vms", &[], "").await;
+        assert_eq!(code, 401);
+
+        // 2. Stateless GET /mcp returns 405
+        let (code, _) = raw_http(&base, "GET", "/mcp", &auth, "").await;
+        assert_eq!(code, 405);
+
+        // 3. Create VM with idempotency key + replay + conflict
+        let idem = [
+            ("Authorization", "Bearer test-secret"),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "idem-1"),
+        ];
+        let body = r#"{"project_id":"demo","name":"box-a"}"#;
+        let (code, out1) = raw_http(&base, "POST", "/v1/vms", &idem, body).await;
+        assert_eq!(code, 202);
+        let vm1: Value = serde_json::from_str(&out1).unwrap();
+        let vm_id = vm1["vmId"].as_str().unwrap().to_string();
+
+        let (code, out2) = raw_http(&base, "POST", "/v1/vms", &idem, body).await;
+        assert_eq!(code, 202);
+        let replay: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(replay["idempotentReplay"], true);
+        assert_eq!(replay["vmId"], vm_id);
+
+        let (code, _) = raw_http(&base, "POST", "/v1/vms", &idem, r#"{"project_id":"other"}"#).await;
+        assert_eq!(code, 409);
+
+        // 4. Snapshot + Fork + Restore + Delete confirmation
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm_id}/snapshots"), &auth, r#"{"name":"s1"}"#).await;
+        assert_eq!(code, 201);
+
+        let (code, fork_out) = raw_http(&base, "POST", &format!("/v1/vms/{vm_id}/fork"), &auth, r#"{"count":2}"#).await;
+        assert_eq!(code, 202);
+        let fork_v: Value = serde_json::from_str(&fork_out).unwrap();
+        assert_eq!(fork_v["forked"].as_array().unwrap().len(), 2);
+
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/vms/{vm_id}"), &auth, "").await;
+        assert_eq!(code, 409);
+
+        let confirm_auth = [
+            ("Authorization", "Bearer test-secret"),
+            ("X-Confirm-Delete", "box-a"),
+        ];
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/vms/{vm_id}"), &confirm_auth, "").await;
+        assert_eq!(code, 200);
+
+        // 5. MCP tools/call works end-to-end
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_acquire","arguments":{"project_id":"demo"}}}"#;
+        let (code, mcp_out) = raw_http(&base, "POST", "/mcp", &auth, mcp_body).await;
+        assert_eq!(code, 200);
+        assert!(mcp_out.contains("vmId"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

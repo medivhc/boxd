@@ -1,0 +1,20 @@
+# Credentials & secrets (do NOT commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+!credentials*.example
+secrets*
+!secrets*.example
+.git-credentials
+.netrc
+
+# Rust build artifacts & local SQLite databases
+/target
+*.db
+*.db-shm
+*.db-wal

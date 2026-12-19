@@ -1,0 +1,16 @@
+[package]
+name = "boxd-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+boxd-api = { path = "../boxd-api" }
+boxd-domain = { path = "../boxd-domain" }
+boxd-foundation = { path = "../boxd-foundation" }
+boxd-store = { path = "../boxd-store" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

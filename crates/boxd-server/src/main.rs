@@ -62,6 +62,13 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(v) = std::env::var("BOXD_RUNTIME_DIR") {
                 paths.runtime_dir = PathBuf::from(v);
             }
+            // Startup self-check (N8): fail fast with actionable message if BOXD_RUNTIME_DIR is unwritable.
+            if let Err(e) = std::fs::create_dir_all(&paths.runtime_dir) {
+                anyhow::bail!(
+                    "failed to create BOXD_RUNTIME_DIR ({}): {e}. Check systemd RuntimeDirectory=boxd and ownership.",
+                    paths.runtime_dir.display()
+                );
+            }
             if let Ok(v) = std::env::var("BOXD_L2_BRIDGE") {
                 if !v.trim().is_empty() {
                     paths.l2_bridge = Some(v);

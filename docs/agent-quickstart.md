@@ -134,15 +134,15 @@ export BOXD_API_TOKEN="<由用户提供>"
 
 每个 L2 沙箱是独立 Firecracker MicroVM，基于只读根镜像 `dev-full-v1.ext4`（`2.4G`）+ 可写稀疏 ext4 盘 `/data`（默认 **`4 GiB`**）+ 内存盘 `/tmp`（`512 MiB tmpfs`）+ `/run/secrets`（`tmpfs`, `0600`）：
 
-- **已预装工具**：`rustc 1.100.1` + `cargo` + `clippy` + `rustfmt` + `wasm32-unknown-unknown`、`clang 18.1.3`、`mold 2.30.0`、`sccache 0.21.0`、`git 2.43.0`、`python 3.12.3`、`Node v18.19.1`、`pnpm 12.30.1`、`OpenSSH_9.6p1`（仅公钥登录）。
-- **根文件系统 `/` 是只读的**：所有代码、构建产物、可写 Cargo 缓存**必须放在 `/data` 下**（推荐 `/data/workspace` 与 `/data/cargo`），`RUSTUP_HOME=/opt/rustup`、`PATH="/opt/cargo/bin:$PATH"`。
-- **默认网络隔离与出网策略**：
-  - 允许访问 `http://172.16.0.1:9000/boxd-sccache`（**只读共享缓存**，`PUT` 会被阻断返回 `403`）。
-  - 允许访问 `http://172.16.0.1:7421/forward`（**宿主机凭证代理**，见第 4.6 节）。
-  - 允许通过阿里 DNS（`223.5.5.5`/`119.29.29.29`）访问公网国内镜像（如 `mirrors.tuna.tsinghua.edu.cn`、`mirrors.ustc.edu.cn`）。
-  - **禁止**访问 `172.16.0.1:7420`（控制面）、`172.16.0.1:22`（L1 SSH）、其他 L2 VM、私网段与 DoT `853`。
-- **可用 MCP 工具（18/18 已接通，含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
-- **已修复历史痛点（v2.1 升级）**：`exec` 自动刷新活跃度并对 `paused` **及 `stopped`** VM 透明自动恢复；异步任务支持 `stdout_truncated` / `stdout_total_bytes` 截断标志与任务列表/清理；删除后的 VM `name` 自动释放可复用（在线撞名返回 `409`）；`POST /v1/ssh/pin {"vm_id": ...}` 可对称钉住 SSH 2222 端口。
+- **已预装工具与默认调优（v2.2 开箱可用）**：`rustc 1.100.1` + `cargo` + `clippy` + `rustfmt` + `wasm32-unknown-unknown`、`clang 18.1.3`、`mold 2.30.0`、`sccache 0.21.0`、`git 2.43.0`、`python 3.12.3`、`Node v18.19.1`、`pnpm 12.30.1`、`OpenSSH_9.6p1`（仅公钥登录）。镜像已自动默认配置：
+  - **`CARGO_HOME=/data/cargo`**（可写，不再是只读 `/opt/cargo`）且启动自动生成 `/data/cargo/config.toml`（中科大 sparse + `clang` + `mold`）。
+  - **`CARGO_BUILD_JOBS=min(nproc, mem_gib)`**（2G 机默认 `2`，4G 机默认 `4`）、**`CARGO_INCREMENTAL=0`**、**`CARGO_PROFILE_DEV_DEBUG=0`**、**`CARGO_PROFILE_TEST_DEBUG=0`**。
+  - **自动 `4 GiB` Swap**：当内存 `<= 4.5 GiB` 且 `/data` 可用 `>= 10 GiB` 时自动创建并启用 `/data/.boxd-swapfile`，避免 `rustc` 链接阶段 OOM `signal 9`。
+  - **当前默认 `/data` 稀疏盘**：`24 GiB`（`BOXD_VOLUME_SIZE_GIB=24`）。
+- **根文件系统 `/` 是只读的**：所有代码与构建产物请放在 `/data/workspace` 下。
+- **可用 MCP 工具（21/21 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`（免 shell 引号踩坑），以及 `sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **v2.2 可靠性保证**：`exec` 自动刷新活跃度并对 `paused`/`stopped` VM 透明唤醒；内存快照恢复自动校准 UTC 时钟（`clockSynced: true`）；磁盘快照自动执行 `sync` + `fsfreeze`（`synced: true`，回滚不丢文件）；SQLite 已开启 WAL 模式；**注意**：MCP 错误以标准 JSON-RPC `{ "error": { "code", "message" } }` 返回（HTTP `200`），客户端务必先检查 `resp.get("error")` 再读取 `resp.get("result")`。
+- **`sccache 0.21.0` 共享缓存说明**：本项目已验证使用 **`SCCACHE_S3_KEY_PREFIX=medivhc-nexus-next/`** 可命中 `rustfs:9000/boxd-sccache` 中预热的 87+ 对象；普通沙箱为 `SCCACHE_S3_RW_MODE=READ_ONLY`（防投毒，禁止写入）。
 
 ### 4.2 创建沙箱（REST）
 
@@ -274,28 +274,31 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_exec","arguments":{"vm_id":"'"$VM_ID"'","cmd":"echo MCP_OK","is_build":false}}}'
 ```
 
-可用工具一览（18/18 已接通，均含标准 `inputSchema`）：
+可用工具一览（21/21 已接通，均含标准 `inputSchema`）：
 
 | 工具名 | 必填参数 | 可选参数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `sandbox_acquire` | - | `project_id`, `branch`, `name` | 获取沙箱（自动克隆预热快照） |
+| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd` | 获取沙箱（支持 `setup_cmd` 初始化与指定内存） |
 | `sandbox_fork` | `vm_id` | `count` | 纯磁盘 CoW 冷启动 Fork |
 | `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
 | `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长构建/测试 |
+| `sandbox_read_file` | `vm_id`, `path` | `offset`, `limit` | 分页读取 `/data/` 文件（含 `totalBytes` / `truncated`） |
+| `sandbox_search` | `vm_id`, `pattern` | `path`, `max_results` | 在 `/data/` 下 `grep -rnI` 搜索（自动跳过 `.git`/`target`/`node_modules`） |
+| `sandbox_apply_patch` | `vm_id`, `path`, `target`, `replacement` | - | 经 hex JSON 精确替换文件内容（免 shell 引号踩坑） |
 | `sandbox_task_status` | `task_id` | - | 查询异步任务状态、退出码、输出与截断标志 |
 | `sandbox_task_cancel` | `task_id` | - | 取消异步任务并向进程组发送 `SIGTERM`/`SIGKILL` |
 | `sandbox_tasks_list` | - | `vm_id`, `status`, `limit` | 按条件列出异步任务 |
 | `sandbox_task_purge` | - | `vm_id` | 清理已结束的异步任务记录 |
 | `sandbox_lease` | `vm_id` | `task_id`, `ttl_seconds` | 创建/续期保活租约（默认 3600s） |
 | `sandbox_pin_ssh` | - | `vm_id` | 将 `2222` SSH 中继钉住到指定 VM（省略则解除） |
-| `sandbox_snapshot` | `vm_id` | `name` | 创建命名 CoW 快照 |
+| `sandbox_snapshot` | `vm_id` | `name` | 创建命名 CoW 快照（自动 `sync` + `fsfreeze`） |
 | `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚快照 |
 | `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照） |
-| `sandbox_resume` | `vm_id` | - | 恢复（优先热恢复） |
+| `sandbox_resume` | `vm_id` | - | 恢复（优先热恢复并自动校准客机 UTC 时钟） |
 | `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁（`confirm` = `vm_id` 或 `name`，并释放名称） |
-| `project_warmup` | `project_id` | - | 触发项目异步依赖预热 |
-| `project_fast_check` | `project_id`, `vm_id` | - | 执行配方 `[verify].lint_cmd` |
-| `project_fast_test` | `project_id`, `vm_id` | - | 执行配方 `[verify].test_cmd` |
+| `project_warmup` | `project_id` | - | 触发项目异步依赖预热并记录指纹 |
+| `project_fast_check` | `project_id`, `vm_id` | - | 在项目 `workdir` 下执行 `[verify].lint_cmd` |
+| `project_fast_test` | `project_id`, `vm_id` | - | 在项目 `workdir` 下执行 `[verify].test_cmd` |
 
 ---
 

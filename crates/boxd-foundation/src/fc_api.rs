@@ -25,8 +25,17 @@ impl FirecrackerApiClient {
     }
 
     pub async fn request(&self, method: &'static str, path: &'static str, body: Option<Value>) -> Result<(u16, String)> {
+        self.request_with_timeout(method, path, body, self.timeout).await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        method: &'static str,
+        path: &'static str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(u16, String)> {
         let sock = self.api_sock.clone();
-        let timeout = self.timeout;
         let payload = body
             .map(|v| serde_json::to_vec(&v))
             .transpose()?
@@ -119,7 +128,7 @@ impl FirecrackerApiClient {
     /// Per ADR-003, MUST NEVER be reused to clone multiple distinct VMs.
     pub async fn create_snapshot(&self, snapshot_path: &Path, mem_file_path: &Path) -> Result<()> {
         let (code, body) = self
-            .request(
+            .request_with_timeout(
                 "PUT",
                 "/snapshot/create",
                 Some(json!({
@@ -127,6 +136,7 @@ impl FirecrackerApiClient {
                     "snapshot_path": snapshot_path,
                     "mem_file_path": mem_file_path
                 })),
+                Duration::from_secs(60),
             )
             .await?;
         if code >= 300 {
@@ -139,7 +149,7 @@ impl FirecrackerApiClient {
     /// and resumes execution immediately.
     pub async fn load_snapshot(&self, snapshot_path: &Path, mem_file_path: &Path) -> Result<()> {
         let (code, body) = self
-            .request(
+            .request_with_timeout(
                 "PUT",
                 "/snapshot/load",
                 Some(json!({
@@ -148,6 +158,7 @@ impl FirecrackerApiClient {
                     "enable_diff_snapshots": false,
                     "resume_vm": true
                 })),
+                Duration::from_secs(60),
             )
             .await?;
         if code >= 300 {

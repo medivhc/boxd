@@ -61,7 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/ssh", get(get_vm_ssh))
         .route("/v1/vms/:id/ssh/pin", post(pin_vm_ssh))
         .route("/v1/ssh/pin", get(get_ssh_pin).post(pin_ssh_body).delete(clear_ssh_pin))
-        .route("/v1/vms/:id/files", put(put_vm_file))
+        .route("/v1/vms/:id/files", put(put_vm_file).get(get_vm_file))
         .route("/v1/vms/:id/files/chunk", put(put_vm_file_chunk))
         .route("/v1/vms/:id/files/commit", post(commit_vm_file_chunks))
         .route("/v1/vms/:id/pause", post(pause_vm_api))
@@ -167,7 +167,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.1",
+        "api_version": "2.2",
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
@@ -337,7 +337,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.1",
+        "api_version": "2.2",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
@@ -513,7 +513,10 @@ async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, 
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = bg_state.storage.destroy(&vol).await;
-            Ok(json!({ "snapshotId": snap_rec.id, "steps": steps_done }))
+            let fp = request_hash(&serde_json::to_string(&steps_done).unwrap_or_default());
+            let fp_short = &fp[..16];
+            let _ = bg_state.store.update_project_fingerprint(&bg_proj, fp_short).await;
+            Ok(json!({ "snapshotId": snap_rec.id, "fingerprint": fp_short, "steps": steps_done }))
         }
         .await;
 
@@ -562,6 +565,8 @@ struct CreateVmRequest {
     vcpus: u32,
     #[serde(default = "default_mem_mib")]
     mem_mib: u32,
+    #[serde(default)]
+    setup_cmd: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -697,6 +702,40 @@ async fn provision_vm_record(
         };
         return Err((code, json!({ "error": e.to_string() })));
     }
+    let mut setup_result: Option<Value> = None;
+    if let Some(ref setup_cmd) = req.setup_cmd {
+        if !setup_cmd.trim().is_empty() {
+            if let Some(ref rt) = state.runtime {
+                match rt.exec(&vm_id, setup_cmd).await {
+                    Ok(resp) => {
+                        setup_result = Some(json!({
+                            "exitCode": resp.exit_code,
+                            "stdout": resp.stdout,
+                            "stderr": resp.stderr,
+                            "durationMs": resp.duration_ms,
+                        }));
+                        if resp.exit_code != 0 {
+                            let _ = state.store.record_exec_log(&vm_id, setup_cmd, resp.exit_code, &resp.stdout, &resp.stderr, resp.duration_ms as i64).await;
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                json!({
+                                    "error": "setup_cmd failed",
+                                    "vmId": vm_id,
+                                    "setup": setup_result,
+                                }),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            json!({ "error": format!("setup_cmd exec failed: {e}"), "vmId": vm_id }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let op_id = format!("op-{}", Uuid::new_v4().simple());
     let op = OperationRecord {
         id: op_id.clone(),
@@ -716,7 +755,8 @@ async fn provision_vm_record(
             "operationId": op_id,
             "vmId": vm_id,
             "state": "running",
-            "volumePath": vm.volume_path
+            "volumePath": vm.volume_path,
+            "setup": setup_result
         }),
     ))
 }
@@ -765,11 +805,34 @@ async fn snapshot_vm_impl(state: &AppState, id: &str, name: &str) -> Result<(Sta
         kind: state.storage.kind(),
     };
     let snap_tag = format!("{}-{name}", vm.id);
-    let snap_handle = state
-        .storage
-        .snapshot(&vol, &snap_tag)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    // N9: Flush dirty guest ext4 pages (`sync`) and freeze `/data` before btrfs reflink snapshot
+    // so rollback never loses recently written files.
+    let mut synced = false;
+    let snap_handle = if let Some(ref rt) = state.runtime {
+        if let Some(client) = rt.client_for(&vm.id).await {
+            let _ = rt.exec(&vm.id, "sync").await;
+            let st = state.storage.clone();
+            let vol_c = vol.clone();
+            let tag_c = snap_tag.clone();
+            synced = true;
+            client
+                .with_fsfreeze(move || async move { st.snapshot(&vol_c, &tag_c).await })
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+        } else {
+            state
+                .storage
+                .snapshot(&vol, &snap_tag)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+        }
+    } else {
+        state
+            .storage
+            .snapshot(&vol, &snap_tag)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+    };
     let rec = SnapshotRecord {
         id: format!("snap-{}", &Uuid::new_v4().simple().to_string()[..10]),
         vm_or_project_id: vm.id.clone(),
@@ -783,8 +846,13 @@ async fn snapshot_vm_impl(state: &AppState, id: &str, name: &str) -> Result<(Sta
         .insert_snapshot(&rec)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
-    emit_event(state, "vm_snapshot_created", json!({ "vm_id": vm.id, "snapshot": name }));
-    Ok((StatusCode::CREATED, json!(rec)))
+    let _ = state.store.touch_vm_active(&vm.id).await;
+    emit_event(state, "vm_snapshot_created", json!({ "vm_id": vm.id, "snapshot": name, "synced": synced }));
+    let mut out = json!(rec);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("synced".into(), json!(synced));
+    }
+    Ok((StatusCode::CREATED, out))
 }
 
 async fn create_vm_snapshot(
@@ -1022,10 +1090,19 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
     let mut mode = "cold_boot";
+    let mut clock_synced = false;
     if let Some(ref rt) = state.runtime {
         if rt.mem_snapshot_exists(&vm.id).await {
             match rt.restore_from_memory_snapshot(&vm.id).await {
-                Ok(_) => mode = "memory_snapshot_restore",
+                Ok(_) => {
+                    mode = "memory_snapshot_restore";
+                    // N10: Firecracker memory snapshot freezes guest wall clock at suspend time;
+                    // resync UTC clock immediately via vsock so cargo/git/TLS timestamps stay accurate.
+                    let now_unix = Utc::now().timestamp();
+                    if let Ok(r) = rt.exec(&vm.id, &format!("date -u -s @{now_unix} >/dev/null 2>&1")).await {
+                        clock_synced = r.exit_code == 0;
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(vm_id = %vm.id, error = %e, "memory snapshot restore failed; falling back to cold boot");
                     rt.delete_memory_snapshot(&vm.id).await;
@@ -1043,8 +1120,8 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
         }
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
-    emit_event(state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running", "mode": mode }));
-    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "running", "mode": mode })))
+    emit_event(state, "vm_resumed", json!({ "vm_id": vm.id, "state": "running", "mode": mode, "clock_synced": clock_synced }));
+    Ok((StatusCode::OK, json!({ "vmId": vm.id, "state": "running", "mode": mode, "clockSynced": clock_synced })))
 }
 
 async fn resume_vm(
@@ -1460,6 +1537,167 @@ struct PutFileRequest {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct ReadFileQuery {
+    path: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_read_limit")]
+    limit: usize,
+}
+fn default_read_limit() -> usize {
+    65536
+}
+
+fn is_safe_data_path(path: &str) -> bool {
+    path.starts_with("/data/") && !path.contains("..") && !path.contains('\0')
+}
+
+async fn read_vm_file_impl(
+    state: &AppState,
+    id: &str,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    if !is_safe_data_path(path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "path must stay strictly inside /data/ without '..'" }),
+        ));
+    }
+    let capped_limit = limit.clamp(1, 512 * 1024);
+    let escaped_path = path.replace('\'', "'\\''");
+    let py = format!(
+        "python3 -c \"import json,os,sys; p='{escaped_path}'; \
+sys.exit(44) if not os.path.isfile(p) else None; \
+b=open(p,'rb').read(); tot=len(b); off={offset}; lim={capped_limit}; \
+chunk=b[off:off+lim]; \
+print(json.dumps({{'totalBytes':tot,'offset':off,'limit':lim,'truncated':(off+len(chunk)<tot),'content':chunk.decode('utf-8','replace')}}))\""
+    );
+    match exec_vm_impl(state, id, &py, false).await {
+        Ok((_, body)) => {
+            let exit = body.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if exit == 44 {
+                return Err((StatusCode::NOT_FOUND, json!({ "error": format!("file not found: {path}") })));
+            }
+            if exit != 0 {
+                return Err((StatusCode::BAD_REQUEST, body));
+            }
+            let stdout = body.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+            match serde_json::from_str::<Value>(stdout.trim()) {
+                Ok(mut parsed) => {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("vmId".into(), json!(id));
+                        obj.insert("path".into(), json!(path));
+                    }
+                    Ok((StatusCode::OK, parsed))
+                }
+                Err(_) => Ok((StatusCode::OK, json!({ "vmId": id, "path": path, "content": stdout, "truncated": false }))),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn get_vm_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ReadFileQuery>,
+) -> impl IntoResponse {
+    match read_vm_file_impl(&state, &id, &q.path, q.offset, q.limit).await {
+        Ok((code, body)) | Err((code, body)) => (code, Json(body)),
+    }
+}
+
+async fn search_vm_files_impl(
+    state: &AppState,
+    id: &str,
+    pattern: &str,
+    path: &str,
+    max_results: usize,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    if pattern.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, json!({ "error": "pattern must not be empty" })));
+    }
+    if !is_safe_data_path(path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "path must stay strictly inside /data/ without '..'" }),
+        ));
+    }
+    let lim = max_results.clamp(1, 500);
+    let esc_pat = pattern.replace('\'', "'\\''");
+    let esc_path = path.replace('\'', "'\\''");
+    let cmd = format!(
+        "grep -rnI --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules -- '{esc_pat}' '{esc_path}' 2>/dev/null | head -n {lim} || true"
+    );
+    let (_, body) = exec_vm_impl(state, id, &cmd, false).await?;
+    let stdout = body.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+    let matches: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    Ok((
+        StatusCode::OK,
+        json!({
+            "vmId": id,
+            "path": path,
+            "pattern": pattern,
+            "count": matches.len(),
+            "matches": matches,
+        }),
+    ))
+}
+
+async fn patch_vm_file_impl(
+    state: &AppState,
+    id: &str,
+    path: &str,
+    target: &str,
+    replacement: &str,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    if !is_safe_data_path(path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "path must stay strictly inside /data/ without '..'" }),
+        ));
+    }
+    if target.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, json!({ "error": "target must not be empty" })));
+    }
+    // Pass payload via hex-encoded JSON to completely eliminate shell quoting hazards (B13) with zero new deps.
+    let payload = serde_json::to_string(&json!({
+        "path": path,
+        "target": target,
+        "replacement": replacement,
+    }))
+    .unwrap_or_default();
+    let hex_payload = hex::encode(payload.as_bytes());
+    let cmd = format!(
+        "python3 -c \"import json,os,sys; d=json.loads(bytes.fromhex('{hex_payload}').decode()); p=d['path']; \
+sys.exit(44) if not os.path.isfile(p) else None; \
+s=open(p,'r',encoding='utf-8').read(); c=s.count(d['target']); \
+sys.exit(45) if c==0 else None; \
+open(p,'w',encoding='utf-8').write(s.replace(d['target'], d['replacement'])); \
+print(json.dumps({{'replacements':c,'path':p}}))\""
+    );
+    let (_, body) = exec_vm_impl(state, id, &cmd, false).await?;
+    let exit = body.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if exit == 44 {
+        return Err((StatusCode::NOT_FOUND, json!({ "error": format!("file not found: {path}") })));
+    }
+    if exit == 45 {
+        return Err((StatusCode::CONFLICT, json!({ "error": "target text not found in file" })));
+    }
+    if exit != 0 {
+        return Err((StatusCode::BAD_REQUEST, body));
+    }
+    let stdout = body.get("stdout").and_then(|v| v.as_str()).unwrap_or("{}");
+    let mut parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| json!({ "path": path }));
+    if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("vmId".into(), json!(id));
+    }
+    Ok((StatusCode::OK, parsed))
+}
+
 async fn put_vm_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1818,7 +2056,10 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                             "properties": {
                                 "project_id": { "type": "string", "description": "Project ID (default: default)" },
                                 "branch": { "type": "string", "description": "Git branch label (default: main)" },
-                                "name": { "type": "string", "description": "Optional unique VM name" }
+                                "name": { "type": "string", "description": "Optional unique VM name" },
+                                "vcpus": { "type": "integer", "description": "Optional vCPU count (default: 4)" },
+                                "mem_mib": { "type": "integer", "description": "Optional memory in MiB (default: 2048; use 4096 for full Rust tests)" },
+                                "setup_cmd": { "type": "string", "description": "Optional idempotent shell command run immediately after boot (fails request if exit != 0)" }
                             }
                         }
                     },
@@ -1990,6 +2231,48 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                         }
                     },
                     {
+                        "name": "sandbox_read_file",
+                        "description": "Read a file inside /data/ with offset/limit pagination and truncation metadata (no shell quoting needed)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "path": { "type": "string", "description": "Absolute path under /data/" },
+                                "offset": { "type": "integer", "description": "Byte offset (default: 0)" },
+                                "limit": { "type": "integer", "description": "Max bytes to return (default: 65536, max: 524288)" }
+                            },
+                            "required": ["vm_id", "path"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_search",
+                        "description": "Search text files under /data/ excluding .git/target/node_modules",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "pattern": { "type": "string", "description": "Pattern to search (grep -rnI)" },
+                                "path": { "type": "string", "description": "Directory under /data/ (default: /data/workspace)" },
+                                "max_results": { "type": "integer", "description": "Max matched lines (default: 100, max: 500)" }
+                            },
+                            "required": ["vm_id", "pattern"]
+                        }
+                    },
+                    {
+                        "name": "sandbox_apply_patch",
+                        "description": "Replace exact text inside a file under /data/ safely via base64 JSON (zero shell escaping issues)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "path": { "type": "string", "description": "Absolute path under /data/" },
+                                "target": { "type": "string", "description": "Exact existing text to replace" },
+                                "replacement": { "type": "string", "description": "Replacement text" }
+                            },
+                            "required": ["vm_id", "path", "target", "replacement"]
+                        }
+                    },
+                    {
                         "name": "project_fast_check",
                         "description": "Run declared lint/check command with build queue semaphore",
                         "inputSchema": {
@@ -2023,12 +2306,16 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                 "sandbox_acquire" => {
                     let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
                     let branch = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+                    let vcpus = args.get("vcpus").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
+                    let mem_mib = args.get("mem_mib").and_then(|v| v.as_u64()).unwrap_or(2048) as u32;
+                    let setup_cmd = args.get("setup_cmd").and_then(|v| v.as_str()).map(String::from);
                     provision_vm_record(&state, &CreateVmRequest {
                         project_id,
                         name: args.get("name").and_then(|v| v.as_str()).map(String::from),
                         branch,
-                        vcpus: 4,
-                        mem_mib: 2048,
+                        vcpus,
+                        mem_mib,
+                        setup_cmd,
                     }, None).await
                 }
                 "sandbox_fork" => {
@@ -2039,18 +2326,59 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                 "sandbox_exec" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
                     let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
-                    let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
-                    exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                    if vm_id.is_empty() || cmd.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and cmd" })))
+                    } else {
+                        let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                        let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+                        exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                    }
                 }
                 "sandbox_exec_async" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
                     let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
-                    exec_vm_with_options(&state, vm_id, cmd, is_build, true, timeout_secs, false).await
+                    if vm_id.is_empty() || cmd.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and cmd" })))
+                    } else {
+                        let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                        exec_vm_with_options(&state, vm_id, cmd, is_build, true, timeout_secs, false).await
+                    }
+                }
+                "sandbox_read_file" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if vm_id.is_empty() || path.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and path" })))
+                    } else {
+                        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
+                        read_vm_file_impl(&state, vm_id, path, offset, limit).await
+                    }
+                }
+                "sandbox_search" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                    if vm_id.is_empty() || pattern.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and pattern" })))
+                    } else {
+                        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/data/workspace");
+                        let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                        search_vm_files_impl(&state, vm_id, pattern, path, max_results).await
+                    }
+                }
+                "sandbox_apply_patch" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                    if vm_id.is_empty() || path.is_empty() || target.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id, path, target" })))
+                    } else {
+                        patch_vm_file_impl(&state, vm_id, path, target, replacement).await
+                    }
                 }
                 "sandbox_task_status" => {
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2148,7 +2476,17 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                                     spec.verify.test_cmd
                                 };
                                 match maybe_cmd {
-                                    Some(cmd) => exec_vm_impl(&state, vm_id, &cmd, true).await,
+                                    Some(cmd) => {
+                                        let wd = if spec.project.workdir.trim().is_empty() {
+                                            "/data/workspace"
+                                        } else {
+                                            spec.project.workdir.as_str()
+                                        };
+                                        let full_cmd = format!(
+                                            "if [ -d '{wd}' ]; then cd '{wd}'; else echo 'workdir missing: {wd}' >&2; exit 2; fi; {cmd}"
+                                        );
+                                        exec_vm_impl(&state, vm_id, &full_cmd, true).await
+                                    }
                                     None => Err((StatusCode::BAD_REQUEST, json!({ "error": format!("no verify command declared for {tool}") }))),
                                 }
                             }

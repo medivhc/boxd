@@ -7,8 +7,8 @@
 
 | 方法 | 路径 | 说明 | 关键返回字段 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.1"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
-| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.1"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.2"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.2"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
 | `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
 
 ## 2. 受保护 REST 端点（需要 `BOXD_API_TOKEN`）
@@ -27,15 +27,15 @@
 | 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
 | `GET` | `/v1/vms` | - | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "vm": VmRecord, "remaining_cooldown_secs" }] }`（同时保留顶层兼容字段与嵌套对象） |
-| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?" }`（默认 `branch="main"`, `vcpus=4`, `mem_mib=2048`） | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（默认 `4`）稀疏卷；幂等冲突返回 `409` |
+| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?" }` | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（L1 现网 `24`）稀疏卷；支持开机后执行幂等 `setup_cmd` |
 | `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
 | `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
 | `GET` | `/v1/vms/:id/snapshots` | - | `200` | `{ "snapshots": [SnapshotRecord] }` |
-| `POST` | `/v1/vms/:id/snapshots` | `{ "name": "snap-a" }` | `201` | 创建命名 CoW 磁盘快照 |
+| `POST` | `/v1/vms/:id/snapshots` | `{ "name": "snap-a" }` | `201` | 先执行 `sync` + `fsfreeze` 再创建命名 CoW 磁盘快照，返回 `synced: true` |
 | `POST` | `/v1/vms/:id/fork` | `{ "count": 1 }` | `202` | 执行 `sync` + `fsfreeze` 后通过 CoW 磁盘冷启 Fork 出 `count` 台独立沙箱（不复制内存或 `/run/secrets`） |
 | `POST` | `/v1/vms/:id/restore` | 可选 `{ "snapshot_name": "..." }` | `202` | 停机并原地回滚磁盘至指定/最新快照后重启 |
 | `POST` | `/v1/vms/:id/suspend` | - | `200` | 未达上限（`max_paused_vms=4`, `15 GiB`）时拍同 VM `zstd` 内存快照进入 `paused`，否则停机保留盘进入 `stopped`；返回 `{ "vmId", "state", "mode", "snapshotBytes" }` |
-| `POST` | `/v1/vms/:id/resume` | - | `200` | 若存在 `mem.bin.zst` 走热恢复（`mode="memory_snapshot_restore"`），否则磁盘冷启（`mode="cold_boot"`） |
+| `POST` | `/v1/vms/:id/resume` | - | `200` | 内存快照热恢复并自动同步客机 UTC 时钟（`clockSynced: true`），否则冷启 |
 | `POST` | `/v1/vms/:id/pause` | - | `200` | 直接经 Firecracker `api.sock` 执行 `PATCH /vm { "state": "Paused" }` |
 | `POST` | `/v1/vms/:id/unpause` | - | `200` | 直接经 Firecracker `api.sock` 执行 `PATCH /vm { "state": "Resumed" }` |
 
@@ -55,6 +55,7 @@
 | `GET` | `/v1/ssh/pin` | - | `200` | 查询当前钉住的 VM ID |
 | `POST` | `/v1/ssh/pin` | `{ "vm_id": "vm-xxx" }`（为空/null 则取消） | `200` | 对称设置/取消 `127.0.0.1:2222` 钉住目标 |
 | `DELETE` | `/v1/ssh/pin` | - | `200` | 取消钉住，恢复路由到最新活跃 VM |
+| `GET` | `/v1/vms/:id/files` | 查询参数 `path`（限 `/data/`），`offset`（默认 `0`），`limit`（默认 `65536`，上限 `524288`） | `200` | 返回 `{ vmId, path, content, offset, limit, totalBytes, truncated }` |
 | `PUT` | `/v1/vms/:id/files` | `{ "path": "/data/workspace/...", "content": "..." }` | `200` | 严格限制 `/data/workspace/` 且禁止 `..`，违规返回 `400` |
 | `PUT` | `/v1/vms/:id/files/chunk` | 查询参数 `upload_id`, `index`；请求体为原始二进制字节 | `200` | 校验 VM 存在与路径段安全，写入 `/var/lib/boxd/uploads/<id>/<upload_id>/<index:06>.part` |
 | `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name" }` | `200` | 流式按序拼接至 `/var/lib/boxd/uploads/<id>/<dest_name>`，计算返回 `bytes`、`sha256`、`stagedPath` 并删除分片目录 |
@@ -78,30 +79,34 @@
 
 状态码：`400` 非 `https://` 或非法 host；`401` 无效或已吊销令牌；`403` 域名或路径不在白名单；`502` 上游 curl 失败。
 
-## 4. MCP JSON-RPC 工具参考（18 个，全量含 `inputSchema`）
+## 4. MCP JSON-RPC 工具参考（21 个，全量含 `inputSchema`）
 
-端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`（返回完整 JSON Schema `inputSchema`）、`tools/call`。
+端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`（返回完整 JSON Schema `inputSchema`）、`tools/call`。  
+> **错误处理约定**：遵循 JSON-RPC 2.0，错误返回 HTTP `200` 且包含顶层 `"error": { "code", "message" }`（无 `"result"`），客户端请**优先判断 `error` 字段**。
 
 | 工具名 | 必填参数 | 可选参数 | 行为 |
 | :--- | :--- | :--- | :--- |
-| `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线（同 `POST /v1/projects/:id/warmup`） |
-| `sandbox_acquire` | - | `project_id`（默认 `"default"`）, `branch`（默认 `"main"`）, `name` | 创建或克隆预热快照获得隔离 L2 |
+| `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线并更新 `last_fingerprint` |
+| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd` | 创建或克隆预热快照获得隔离 L2（支持 `setup_cmd`） |
 | `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork |
 | `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
 | `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长任务 |
-| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、输出与截断标志（`stdout_truncated`/`stdout_total_bytes`） |
+| `sandbox_read_file` | `vm_id`, `path` | `offset`, `limit` | 分页读取 `/data/` 文件并附带 `totalBytes`/`truncated` |
+| `sandbox_search` | `vm_id`, `pattern` | `path`, `max_results` | 在 `/data/` 下 `grep -rnI` 搜索（排除 `.git`/`target`/`node_modules`） |
+| `sandbox_apply_patch` | `vm_id`, `path`, `target`, `replacement` | - | 经 hex JSON 精确替换文本（免 shell 引号问题） |
+| `sandbox_task_status` | `task_id` | - | 查询异步任务状态、输出与截断标志 |
 | `sandbox_task_cancel` | `task_id` | - | 取消异步任务并杀进程组防僵尸 |
 | `sandbox_tasks_list` | - | `vm_id`, `status`, `limit` | 按条件列出异步任务 |
 | `sandbox_task_purge` | - | `vm_id` | 清理已完成/已结束任务记录 |
 | `sandbox_lease` | `vm_id` | `task_id`, `ttl_seconds`（默认 `3600`） | 创建或续期保活租约 |
 | `sandbox_pin_ssh` | - | `vm_id` | 将 `2222` SSH 中继钉住到指定 VM（省略则解除） |
-| `sandbox_snapshot` | `vm_id` | `name`（默认 `"snap"`） | 创建命名 CoW 磁盘快照 |
+| `sandbox_snapshot` | `vm_id` | `name`（默认 `"snap"`） | 先 `sync`+`fsfreeze` 再创建 CoW 快照（`synced: true`） |
 | `sandbox_rollback` | `vm_id` | `snapshot_name` | 原地回滚至指定或最新快照 |
 | `sandbox_suspend` | `vm_id` | - | 休眠（优先 `zstd` 内存快照进入 `paused`） |
-| `sandbox_resume` | `vm_id` | - | 恢复（优先内存热恢复，否则磁盘冷启） |
+| `sandbox_resume` | `vm_id` | - | 恢复（热恢复后自动校准客机 UTC 时钟） |
 | `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁沙箱并释放名称 |
-| `project_fast_check` | `project_id`, `vm_id` | - | 执行配方 `[verify].lint_cmd`（自动占用 `BuildSemaphore`） |
-| `project_fast_test` | `project_id`, `vm_id` | - | 执行配方 `[verify].test_cmd`（自动占用 `BuildSemaphore`） |
+| `project_fast_check` | `project_id`, `vm_id` | - | 强制 `cd <workdir>` 后执行 `[verify].lint_cmd` |
+| `project_fast_test` | `project_id`, `vm_id` | - | 强制 `cd <workdir>` 后执行 `[verify].test_cmd` |
 
 ## 5. SSE 实时事件流
 

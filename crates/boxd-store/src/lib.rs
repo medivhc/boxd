@@ -89,6 +89,15 @@ impl BoxdStore {
             .connect(database_url)
             .await
             .with_context(|| format!("failed to open sqlite db: {database_url}"))?;
+        // Enable WAL + busy_timeout so concurrent control-plane/stats reads never stall 1-5s
+        // behind snapshot/exec writes (addresses journal slow statements & C1 resets).
+        for pragma in [
+            "PRAGMA journal_mode = WAL;",
+            "PRAGMA synchronous = NORMAL;",
+            "PRAGMA busy_timeout = 5000;",
+        ] {
+            let _ = sqlx::query(pragma).execute(&pool).await;
+        }
         let store = Self { pool };
         store.migrate().await?;
         Ok(store)
@@ -215,6 +224,17 @@ impl BoxdStore {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|r| r.get("spec_toml")))
+    }
+
+    pub async fn update_project_fingerprint(&self, id: &str, fingerprint: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE projects SET last_fingerprint = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(fingerprint)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn list_projects(&self) -> Result<Vec<(String, String, Option<String>)>> {

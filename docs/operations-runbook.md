@@ -91,9 +91,18 @@ nexus publish boxd-ssh --port 2222 --host 127.0.0.1 --proto tcp
 nexus ls boxd-l1
 ```
 
-> **安全必做（Phase 1.4）**：请在管理节点 **`anchor`** 上为 **`boxd-l1`（节点 ID `a7c0c745`）** 配置单向受限 ACL：
-> - **允许**：受信任设备入站访问 `boxd-l1/boxd-api` 与 `boxd-l1/boxd-ssh`。
-> - **禁止**：`boxd-l1` 主动连接其他设备或执行远端 `nexus exec`。
+> **安全必做（Phase 1.4，需在 `anchor` 执行）**：`boxd-l1`（节点 ID `a7c0c745`）为成员节点，无权修改名册/Vault/Agent 凭据（实测 `nexus vault put` 返回 `106`）。请在管理设备 **`anchor`** 上运行 [../scripts/anchor-setup-boxd-acl.sh](../scripts/anchor-setup-boxd-acl.sh) 完成三件事：
+> 1. 将 `BOXD_API_TOKEN` 加密写入 Nexus Vault（条目名 `boxd-api-token`，仅同步给 `boxd-l1` 与授权客户端，可选 `--signed` 启用手机生物识别放行）。
+> 2. 签发最小权限 `nxa1-` 凭据（`boxd-dev`，仅授予 `svc.connect@boxd-l1/svc/boxd-api`、`svc.connect@boxd-l1/svc/boxd-ssh`、`drive.read@*/drive/boxd-docs`，不授予 `term.exec@boxd-l1` 或其他设备访问）。
+> 3. 客户端配合 [../scripts/boxd-vault-run.sh](../scripts/boxd-vault-run.sh) 通过 `nexus run --secret BOXD_API_TOKEN=vault:boxd-api-token` 零明文调用。
+>
+> ```bash
+> # 在 anchor 上先预览，再实际执行：
+> ./scripts/anchor-setup-boxd-acl.sh --dry-run
+> ./scripts/anchor-setup-boxd-acl.sh --device <client-device> --token-from-ssh boxd@192.168.133.10
+> ```
+>
+> **SSH 网关密钥维护**：`boxd-server` 首次以 `BOXD_SSH_MODE=gateway` 启动会自动生成 `/var/lib/boxd/ssh_host_ed25519_key(.pub)` 与 `/var/lib/boxd/ssh_guest_ed25519_key(.pub)`。重建 `dev-full-v1.ext4` 时，请务必将 `/var/lib/boxd/ssh_guest_ed25519_key.pub` 追加到镜像的 `/root/.ssh/authorized_keys`（权限 `0600`）。
 
 ## 6. 常见故障排查
 

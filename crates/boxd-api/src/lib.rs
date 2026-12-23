@@ -1193,6 +1193,24 @@ struct ExecRequest {
     detach: bool,
 }
 
+pub async fn ensure_vm_running_by_id(state: &AppState, id_or_name: &str) -> Result<(VmRecord, Option<String>), (StatusCode, Value)> {
+    let vm = match state.store.get_vm(id_or_name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    if vm.state == VmState::Deleted {
+        return Err((StatusCode::NOT_FOUND, json!({ "error": "vm is deleted" })));
+    }
+    ensure_vm_running_for_exec(state, &vm).await?;
+    let _ = state.store.touch_vm_active(&vm.id).await;
+    let guest_ip = match state.runtime {
+        Some(ref rt) => rt.guest_ip_for(&vm.id).await,
+        None => None,
+    };
+    Ok((vm, guest_ip))
+}
+
 async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(), (StatusCode, Value)> {
     let Some(ref rt) = state.runtime else {
         return Ok(());
@@ -1799,7 +1817,10 @@ async fn get_vm_ssh(
         StatusCode::OK,
         Json(json!({
             "vmId": vm.id,
-            "user": "root",
+            "user": vm.id,
+            "legacyUser": "root",
+            "routing": "username",
+            "command": format!("ssh -p 2222 {}@127.0.0.1", vm.id),
             "host": "127.0.0.1",
             "port": 2222,
             "guestIp": guest_ip,

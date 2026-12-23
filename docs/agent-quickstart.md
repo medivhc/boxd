@@ -24,7 +24,7 @@
 | **管理设备（审批方）** | `anchor`（racknerd） |
 | **目标 `boxd` 宿主机节点名** | **`boxd-l1`**（节点 ID `a7c0c745`） |
 | **已发布服务 1（控制面/MCP/UI）** | **`boxd-l1/boxd-api`**（`http`，自动注入 `BOXD_API_URL=http://{addr}`，健康检查 `/v1/health`） |
-| **已发布服务 2（动态 SSH/SCP）** | **`boxd-l1/boxd-ssh`**（`tcp`，动态转发至最新活跃 L2 的 `:22`） |
+| **已发布服务 2（SSH 用户名路由网关）** | **`boxd-l1/boxd-ssh`**（`tcp`，内置 `russh` 堡垒网关，支持 `<vm_id>@host`、`<name>@host`、`root+<vm>@host`、`root@host` 及 `paused`/`stopped` 透明唤醒） |
 
 ---
 
@@ -121,7 +121,15 @@ export BOXD_API_URL="http://127.0.0.1:7420"
 export BOXD_API_TOKEN="<由用户提供>"
 ```
 
-> 若使用 `nexus run` 自动注入 URL：
+> 若使用 `nexus run` 自动注入 URL（配合 Vault 免明文令牌，推荐）：
+> ```bash
+> # 管理员先在 anchor 上将 BOXD_API_TOKEN 写入 Vault（条目名 boxd-api-token）：
+> #   ./scripts/anchor-setup-boxd-acl.sh --device <你的设备名> --token-from-ssh boxd@192.168.133.10
+> # 本机同步一次后即可零明文运行：
+> nexus vault sync
+> ./scripts/boxd-vault-run.sh -- sh -c 'curl -fsS "$BOXD_API_URL/v1/health"'
+> ```
+> 若仅需注入 URL（手动管理令牌）：
 > ```bash
 > nexus run --use boxd-l1/boxd-api -- sh -c 'curl -fsS "$BOXD_API_URL/v1/health"'
 > ```
@@ -170,13 +178,17 @@ echo "VM_ID=$VM_ID"
      -H "Content-Type: application/json" \
      -d '{"path":"/data/workspace/hello.txt","content":"hello boxd\n"}'
    ```
-2. **SSH/SCP 直传代码包（最快，实测 29–37 MB/s；仅在你是当前最新活跃 VM 且本机公钥已在 L2 `authorized_keys` 时可用）**：
+2. **SSH/SCP 用户名路由直传（推荐，内置 `russh` 堡垒网关，多机并行不串台！）**：
    ```bash
    tar --exclude=.git --exclude=target -czf /tmp/src.tar.gz -C <你的仓库目录> .
-   ssh -p 2222 root@127.0.0.1 'mkdir -p /data/workspace/src'
-   scp -P 2222 /tmp/src.tar.gz root@127.0.0.1:/data/workspace/src.tar.gz
+   # 支持 <vm_id>@127.0.0.1、<vm_name>@127.0.0.1、root+<vm>@127.0.0.1（以及兼容旧版的 root@127.0.0.1）
+   ssh -p 2222 "${VM_ID}@127.0.0.1" 'mkdir -p /data/workspace/src'
+   scp -P 2222 /tmp/src.tar.gz "${VM_ID}@127.0.0.1:/data/workspace/src.tar.gz"
    ```
-   > 多台 L2 并行时，`127.0.0.1:2222` 固定路由到 `guest_cid` 最大（最新启动）的那台 L2；并行 Agent 请优先用 `POST /v1/vms/:id/exec`（走独立 `AF_VSOCK` 精确寻址！）。
+   > - 目标 VM 若处于 `paused` 或 `stopped`，SSH 连接时会自动**透明唤醒**并直连其 L2 `sshd`。
+   > - 支持交互式 PTY、`exec`、退出码透传以及 OpenSSH 9+ `scp`（`sftp` 子系统）。
+   > - 仅校验 `/home/boxd/.ssh/authorized_keys`（或 `BOXD_SSH_AUTHORIZED_KEYS`）中的授权公钥，未知 VM 或未授权公钥直接拒绝。
+   > - `GET /v1/vms/$VM_ID/ssh` 会返回 `"routing": "username"`、`"user": "$VM_ID"` 与 `"command": "ssh -p 2222 $VM_ID@127.0.0.1"`。
 3. **大文件分片上传（流式落盘 + SHA-256 校验，暂存 L1 `/var/lib/boxd/uploads/<vm_id>/<dest_name>`）**：
    ```bash
    curl -fsS -X PUT "$BOXD_API_URL/v1/vms/$VM_ID/files/chunk?upload_id=u1&index=0" \

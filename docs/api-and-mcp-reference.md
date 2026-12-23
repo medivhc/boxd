@@ -50,7 +50,7 @@
 | `DELETE` | `/v1/vms/:id/tasks` | - | `200` | 清理该 VM 所有已结束任务记录 |
 | `GET` | `/v1/tasks/:task_id` | - | `200` | 返回异步任务状态与输出（含 `stdout_truncated`、`stdout_total_bytes`、`stderr_truncated`、`stderr_total_bytes`） |
 | `POST` | `/v1/tasks/:task_id/cancel` | - | `200` | 取消任务并向 Guest `exec_id` 进程组发送 `SIGTERM`→`SIGKILL` |
-| `GET` | `/v1/vms/:id/ssh` | - | `200` | `{ "vmId", "user": "root", "host": "127.0.0.1", "port": 2222, "guestIp", "pinned", "nexusService": "boxd-l1/boxd-ssh" }` |
+| `GET` | `/v1/vms/:id/ssh` | - | `200` | `{ "vmId", "user": "<vm_id>", "legacyUser": "root", "routing": "username", "command": "ssh -p 2222 <vm_id>@127.0.0.1", "host": "127.0.0.1", "port": 2222, "guestIp", "pinned", "nexusService": "boxd-l1/boxd-ssh" }` |
 | `POST` | `/v1/vms/:id/ssh/pin` | - | `200` | 将 `127.0.0.1:2222` SSH 中继钉住到指定 VM |
 | `GET` | `/v1/ssh/pin` | - | `200` | 查询当前钉住的 VM ID |
 | `POST` | `/v1/ssh/pin` | `{ "vm_id": "vm-xxx" }`（为空/null 则取消） | `200` | 对称设置/取消 `127.0.0.1:2222` 钉住目标 |
@@ -167,5 +167,9 @@ test_cmd = "cargo test"
 | `BOXD_MEM_SNAP_DIR` | `/var/lib/boxd/storage/mem-snapshots` | 同 VM `zstd` 内存快照存储目录（`0700`） |
 | `BOXD_VOLUME_SIZE_GIB` | `4` | 新建稀疏 `/data` ext4 卷大小（1–64 GiB） |
 | `BOXD_CRED_PROXY_BIND` | 无 | 设置如 `172.16.0.1:7421` 启动宿主机凭证转发代理 |
-| `BOXD_SSH_BIND_ADDR` | 无 | 设置如 `127.0.0.1:2222` 启动动态 SSH TCP 中继 |
-| `BOXD_SSH_TARGET` | 无 | 可选固定回退目标（如 `172.16.0.2:22`） |
+| `BOXD_SSH_BIND_ADDR` | 无 | 设置如 `127.0.0.1:2222` 启动 `boxd-ssh` 监听 |
+| `BOXD_SSH_MODE` | `gateway` | `gateway`（`russh 0.65` 用户名路由堡垒网关）或 `tcp`（旧版直通转发） |
+| `BOXD_SSH_HOST_KEY` | `/var/lib/boxd/ssh_host_ed25519_key` | SSH 网关服务端 ed25519 主机私钥（首次启动自动生成） |
+| `BOXD_SSH_GUEST_KEY` | `/var/lib/boxd/ssh_guest_ed25519_key` | SSH 网关连 L2 `sshd` 的内部 ed25519 私钥（需将 `.pub` 注入镜像 `/root/.ssh/authorized_keys`） |
+| `BOXD_SSH_AUTHORIZED_KEYS` | `/home/boxd/.ssh/authorized_keys` | 客户端公钥白名单文件（热加载，无需重启） |
+| `BOXD_SSH_TARGET` | 无 | 可选固定回退目标（仅兼容旧版 `root@host` 无运行中 VM 时使用） |

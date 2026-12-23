@@ -1,4 +1,5 @@
 mod proxy;
+mod ssh_gateway;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -205,31 +206,61 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Optional lightweight dynamic SSH TCP relay listener (e.g. 127.0.0.1:2222 -> latest L2:22).
-    if let Ok(listen_s) = std::env::var("BOXD_SSH_BIND_ADDR") {
-        if !listen_s.trim().is_empty() {
-            let addr: SocketAddr = listen_s.parse().context("invalid BOXD_SSH_BIND_ADDR")?;
-            let fallback = std::env::var("BOXD_SSH_TARGET").ok().filter(|s| !s.trim().is_empty());
-            let rt_clone = runtime.clone();
-            tokio::spawn(async move {
-                if let Err(e) = proxy::run_ssh_tcp_relay(addr, rt_clone, fallback).await {
-                    tracing::error!("boxd-ssh relay error: {e}");
-                }
-            });
-        }
-    }
-
-    let cleanup_rt = runtime.clone();
-    let app = build_router(AppState {
+    let app_state = AppState {
         store,
         storage,
-        runtime,
+        runtime: runtime.clone(),
         cred_proxy,
         policy,
         build_sem,
         auth_token,
         events,
-    });
+    };
+
+    // SSH listener (`BOXD_SSH_BIND_ADDR`, default `127.0.0.1:2222`).
+    // Default mode `gateway`: `russh` username-routing bastion (`<vm_id>@host`, `<name>@host`, `root+<vm>@host`, `root@host`).
+    // Legacy fallback: set `BOXD_SSH_MODE=tcp` for raw TCP forwarding.
+    if let Ok(listen_s) = std::env::var("BOXD_SSH_BIND_ADDR") {
+        if !listen_s.trim().is_empty() {
+            let addr: SocketAddr = listen_s.parse().context("invalid BOXD_SSH_BIND_ADDR")?;
+            let fallback = std::env::var("BOXD_SSH_TARGET").ok().filter(|s| !s.trim().is_empty());
+            let mode = std::env::var("BOXD_SSH_MODE").unwrap_or_else(|_| "gateway".to_string());
+            if mode == "tcp" {
+                let rt_clone = runtime.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = proxy::run_ssh_tcp_relay(addr, rt_clone, fallback).await {
+                        tracing::error!("boxd-ssh tcp relay error: {e}");
+                    }
+                });
+            } else {
+                let gw_cfg = ssh_gateway::SshGatewayConfig {
+                    listen_addr: addr,
+                    host_key_path: PathBuf::from(
+                        std::env::var("BOXD_SSH_HOST_KEY")
+                            .unwrap_or_else(|_| "/var/lib/boxd/ssh_host_ed25519_key".to_string()),
+                    ),
+                    guest_key_path: PathBuf::from(
+                        std::env::var("BOXD_SSH_GUEST_KEY")
+                            .unwrap_or_else(|_| "/var/lib/boxd/ssh_guest_ed25519_key".to_string()),
+                    ),
+                    authorized_keys_path: PathBuf::from(
+                        std::env::var("BOXD_SSH_AUTHORIZED_KEYS")
+                            .unwrap_or_else(|_| "/home/boxd/.ssh/authorized_keys".to_string()),
+                    ),
+                    fallback_target: fallback,
+                };
+                let gw_state = app_state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = ssh_gateway::run_ssh_gateway(gw_cfg, gw_state).await {
+                        tracing::error!("boxd-ssh username-routing gateway error: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    let cleanup_rt = runtime.clone();
+    let app = build_router(app_state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("boxd-server listening on http://{bind_addr} (storage={storage_mode}, runtime={runtime_mode})");

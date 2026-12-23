@@ -121,6 +121,10 @@ export BOXD_API_URL="http://127.0.0.1:7420"
 export BOXD_API_TOKEN="<由用户提供>"
 ```
 
+> 若使用 **自愈隧道守卫脚本**（推荐替代手写 `nohup nexus connect ... &`，内置指数退避重连 + `/v1/health` 巡检 + 只杀自身子进程）：
+> ```bash
+> ./scripts/boxd-connect.sh   # 可选 --api-port 17420 --ssh-port 12222 --no-ssh
+> ```
 > 若使用 `nexus run` 自动注入 URL（配合 Vault 免明文令牌，推荐）：
 > ```bash
 > # 管理员先在 anchor 上将 BOXD_API_TOKEN 写入 Vault（条目名 boxd-api-token）：
@@ -189,10 +193,25 @@ echo "VM_ID=$VM_ID"
    > - 支持交互式 PTY、`exec`、退出码透传以及 OpenSSH 9+ `scp`（`sftp` 子系统）。
    > - 仅校验 `/home/boxd/.ssh/authorized_keys`（或 `BOXD_SSH_AUTHORIZED_KEYS`）中的授权公钥，未知 VM 或未授权公钥直接拒绝。
    > - `GET /v1/vms/$VM_ID/ssh` 会返回 `"routing": "username"`、`"user": "$VM_ID"` 与 `"command": "ssh -p 2222 $VM_ID@127.0.0.1"`。
-3. **大文件分片上传（流式落盘 + SHA-256 校验，暂存 L1 `/var/lib/boxd/uploads/<vm_id>/<dest_name>`）**：
+3. **大文件传输 / 断点续传 / 服务端直拉（v2.5，绕开弱中继）**：
    ```bash
+   # 方式 3A：原始二进制流上传（免 JSON +33% 膨胀，上限 64 MiB）
+   curl -fsS -X PUT "$BOXD_API_URL/v1/vms/$VM_ID/files/raw?path=/data/workspace/app.patch" \
+     -H "Authorization: Bearer $BOXD_API_TOKEN" --data-binary @app.patch
+
+   # 方式 3B：直接上传 tar.gz 并解压至 /data/workspace
+   curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/files/bundle?dest=/data/workspace/src" \
+     -H "Authorization: Bearer $BOXD_API_TOKEN" --data-binary @src.tar.gz
+
+   # 方式 3C：L2 服务端直拉 URL（可选 sha256 校验，彻底绕开 Nexus 中继传大包）
+   curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/files/fetch" \
+     -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"url":"https://example.com/src.tar.gz","path":"/data/workspace/src.tar.gz"}'
+
+   # 方式 3D：分片上传 + 断点续传查询
    curl -fsS -X PUT "$BOXD_API_URL/v1/vms/$VM_ID/files/chunk?upload_id=u1&index=0" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" --data-binary @part0.bin
+   curl -fsS "$BOXD_API_URL/v1/vms/$VM_ID/files/uploads/u1" -H "Authorization: Bearer $BOXD_API_TOKEN"
    curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/files/commit" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
      -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz"}'
@@ -222,6 +241,12 @@ TASK_ID=$(curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/exec" \
 
 # 轮询任务结果（status: queued | running | succeeded | failed | timed_out | cancelled）
 curl -fsS "$BOXD_API_URL/v1/tasks/$TASK_ID" -H "Authorization: Bearer $BOXD_API_TOKEN"
+
+# 增量读取运行中日志（运行中实时读 /tmp/boxd-logs/<task_id>.{out,err}；支持 Idempotency-Key 去重起任务）
+curl -fsS "$BOXD_API_URL/v1/tasks/$TASK_ID/log?offset=0&limit=65536&stream=stdout" -H "Authorization: Bearer $BOXD_API_TOKEN"
+
+# 一键网络诊断（DNS / USTC crates / rustfs / GitHub / swap / 磁盘）
+curl -fsS "$BOXD_API_URL/v1/vms/$VM_ID/netcheck" -H "Authorization: Bearer $BOXD_API_TOKEN"
 
 # 如需取消（会向沙箱内整个进程组发 SIGTERM -> SIGKILL，避免僵尸进程）
 # curl -fsS -X POST "$BOXD_API_URL/v1/tasks/$TASK_ID/cancel" -H "Authorization: Bearer $BOXD_API_TOKEN"

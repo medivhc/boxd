@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response, Sse, sse::Event},
@@ -71,13 +71,28 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/tasks", get(list_vm_tasks).delete(purge_vm_tasks))
         .route("/v1/tasks", get(list_all_tasks).delete(purge_all_tasks))
         .route("/v1/tasks/:task_id", get(get_task))
+        .route("/v1/tasks/:task_id/log", get(get_task_log))
         .route("/v1/tasks/:task_id/cancel", post(cancel_task))
         .route("/v1/vms/:id/ssh", get(get_vm_ssh))
         .route("/v1/vms/:id/ssh/pin", post(pin_vm_ssh))
         .route("/v1/ssh/pin", get(get_ssh_pin).post(pin_ssh_body).delete(clear_ssh_pin))
         .route("/v1/vms/:id/files", put(put_vm_file).get(get_vm_file))
-        .route("/v1/vms/:id/files/chunk", put(put_vm_file_chunk))
+        .route(
+            "/v1/vms/:id/files/raw",
+            put(put_vm_file_raw).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/vms/:id/files/bundle",
+            post(post_vm_file_bundle).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/v1/vms/:id/files/fetch", post(post_vm_file_fetch))
+        .route(
+            "/v1/vms/:id/files/chunk",
+            put(put_vm_file_chunk).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/v1/vms/:id/files/uploads/:upload_id", get(get_vm_upload_status))
         .route("/v1/vms/:id/files/commit", post(commit_vm_file_chunks))
+        .route("/v1/vms/:id/netcheck", get(vm_netcheck))
         .route("/v1/vms/:id/pause", post(pause_vm_api))
         .route("/v1/vms/:id/unpause", post(unpause_vm_api))
         .route("/v1/vms/:id/secrets", post(inject_vm_secret))
@@ -583,7 +598,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.4",
+        "api_version": "2.5",
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
@@ -753,6 +768,288 @@ async fn commit_vm_file_chunks(
     })))
 }
 
+async fn get_vm_upload_status(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path((id, upload_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !is_safe_segment(&id) || !is_safe_segment(&upload_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id or upload_id" })));
+    }
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    let dir = PathBuf::from(format!("/var/lib/boxd/uploads/{}/{upload_id}", vm.id));
+    let mut parts: Vec<Value> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if let Some(num_s) = fname.strip_suffix(".part") {
+                if let Ok(index) = num_s.parse::<usize>() {
+                    let bytes = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+                    total_bytes += bytes;
+                    parts.push(json!({ "index": index, "bytes": bytes }));
+                }
+            }
+        }
+    }
+    parts.sort_by_key(|v| v["index"].as_u64().unwrap_or(0));
+    (
+        StatusCode::OK,
+        Json(json!({
+            "vmId": vm.id,
+            "uploadId": upload_id,
+            "partsCount": parts.len(),
+            "totalBytes": total_bytes,
+            "parts": parts,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct RawFileQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct BundleQuery {
+    #[serde(default = "default_bundle_dest")]
+    dest: String,
+}
+
+fn default_bundle_dest() -> String {
+    "/data/workspace".to_string()
+}
+
+#[derive(Deserialize)]
+struct FetchFileRequest {
+    url: String,
+    path: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+async fn write_bytes_into_vm(
+    state: &AppState,
+    vm_id: &str,
+    dest_path: &str,
+    bytes: &[u8],
+) -> Result<(u64, String), (StatusCode, Value)> {
+    let sha = hex::encode(Sha256::digest(bytes));
+    let total = bytes.len() as u64;
+    if state.runtime.is_none() {
+        return Ok((total, sha));
+    }
+    let esc_path = dest_path.replace('\'', "'\\''");
+    // Truncate/create parent directory first.
+    let init_cmd = format!(
+        "mkdir -p \"$(dirname '{esc_path}')\" && : > '{esc_path}'"
+    );
+    let (_, init_res) = exec_vm_impl(state, vm_id, &init_cmd, false).await?;
+    if init_res["exitCode"].as_i64().unwrap_or(-1) != 0 {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, init_res));
+    }
+    // Stream binary payload in 64 KiB raw chunks (128 KiB hex) over vsock exec — zero SSH dependency.
+    for chunk in bytes.chunks(64 * 1024) {
+        let h = hex::encode(chunk);
+        let append_cmd = format!(
+            "python3 -c \"import sys; open('{esc_path}','ab').write(bytes.fromhex('{h}'))\""
+        );
+        let (_, r) = exec_vm_impl(state, vm_id, &append_cmd, false).await?;
+        if r["exitCode"].as_i64().unwrap_or(-1) != 0 {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, r));
+        }
+    }
+    Ok((total, sha))
+}
+
+async fn put_vm_file_raw(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<RawFileQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if !q.path.starts_with("/data/workspace/") || q.path.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "path must stay strictly inside /data/workspace/ without '..'" })),
+        );
+    }
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match write_bytes_into_vm(&state, &vm.id, &q.path, &body).await {
+        Ok((bytes, sha256)) => (
+            StatusCode::OK,
+            Json(json!({ "vmId": vm.id, "writtenPath": q.path, "bytes": bytes, "sha256": sha256 })),
+        ),
+        Err((c, b)) => (c, Json(b)),
+    }
+}
+
+async fn post_vm_file_bundle(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<BundleQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let dest = q.dest.trim_end_matches('/');
+    if !(dest == "/data/workspace" || dest.starts_with("/data/workspace/")) || dest.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "dest must stay strictly inside /data/workspace without '..'" })),
+        );
+    }
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    let tmp_tar = format!("/tmp/.boxd-bundle-{}.tar.gz", &Uuid::new_v4().simple().to_string()[..10]);
+    let (bytes, sha256) = match write_bytes_into_vm(&state, &vm.id, &tmp_tar, &body).await {
+        Ok(pair) => pair,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    if state.runtime.is_some() {
+        let esc_dest = dest.replace('\'', "'\\''");
+        let cmd = format!(
+            "mkdir -p '{esc_dest}' && tar -xzf '{tmp_tar}' -C '{esc_dest}'; rc=$?; rm -f '{tmp_tar}'; exit $rc"
+        );
+        match exec_vm_impl(&state, &vm.id, &cmd, false).await {
+            Ok((_, r)) if r["exitCode"].as_i64().unwrap_or(-1) == 0 => {}
+            Ok((_, r)) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "tar extraction failed", "detail": r }))),
+            Err((c, b)) => return (c, Json(b)),
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "vmId": vm.id, "dest": dest, "bytes": bytes, "sha256": sha256 })),
+    )
+}
+
+async fn post_vm_file_fetch(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FetchFileRequest>,
+) -> impl IntoResponse {
+    if !(req.url.starts_with("https://") || req.url.starts_with("http://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "url must start with https:// or http://" })),
+        );
+    }
+    if !req.path.starts_with("/data/workspace/") || req.path.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "path must stay strictly inside /data/workspace/ without '..'" })),
+        );
+    }
+    if let Some(ref exp) = req.sha256 {
+        if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "sha256 must be 64 hex chars" })));
+        }
+    }
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    if state.runtime.is_none() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "vmId": vm.id, "url": req.url, "path": req.path, "mode": "mock" })),
+        );
+    }
+    let esc_url = req.url.replace('\'', "'\\''");
+    let esc_path = req.path.replace('\'', "'\\''");
+    let verify_snip = match req.sha256 {
+        Some(ref s) => format!(
+            " && got=$(sha256sum '{esc_path}' | awk '{{print $1}}') && [ \"$got\" = \"{}\" ] || (rm -f '{esc_path}'; echo \"sha256 mismatch: $got\" >&2; exit 46)",
+            s.to_ascii_lowercase()
+        ),
+        None => String::new(),
+    };
+    let cmd = format!(
+        "mkdir -p \"$(dirname '{esc_path}')\" && curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o '{esc_path}' '{esc_url}'{verify_snip} && stat -c %s '{esc_path}' && sha256sum '{esc_path}' | awk '{{print $1}}'"
+    );
+    match exec_vm_impl(&state, &vm.id, &cmd, false).await {
+        Ok((_, r)) if r["exitCode"].as_i64().unwrap_or(-1) == 0 => {
+            let lines: Vec<&str> = r["stdout"].as_str().unwrap_or("").lines().collect();
+            let bytes: u64 = lines.first().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let sha = lines.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(json!({ "vmId": vm.id, "path": req.path, "bytes": bytes, "sha256": sha })),
+            )
+        }
+        Ok((_, r)) if r["exitCode"].as_i64() == Some(46) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": "sha256 mismatch", "detail": r })))
+        }
+        Ok((_, r)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": "fetch failed", "detail": r }))),
+        Err((c, b)) => (c, Json(b)),
+    }
+}
+
+async fn vm_netcheck(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    if state.runtime.is_none() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "vmId": vm.id, "mode": "mock", "ok": true })),
+        );
+    }
+    let cmd = r#"
+python3 - <<'PY'
+import json, os, shutil, socket, subprocess, time
+def probe_http(url, timeout=6):
+    t0 = time.time()
+    p = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", str(timeout), url], capture_output=True, text=True)
+    return {"ok": p.returncode == 0 and p.stdout.strip().startswith(("2","3","4")), "httpCode": p.stdout.strip(), "ms": int((time.time()-t0)*1000), "err": p.stderr.strip()[:120]}
+dns_ok = False; dns_ip = ""
+try:
+    dns_ip = socket.gethostbyname("mirrors.ustc.edu.cn"); dns_ok = True
+except Exception as e:
+    dns_ip = str(e)[:120]
+swap_lines = [l for l in open("/proc/swaps").read().splitlines()[1:] if l.strip()] if os.path.exists("/proc/swaps") else []
+du = shutil.disk_usage("/data") if os.path.isdir("/data") else None
+print(json.dumps({
+    "dns": {"ok": dns_ok, "host": "mirrors.ustc.edu.cn", "result": dns_ip},
+    "ustcCrates": probe_http("https://mirrors.ustc.edu.cn/crates.io-index/config.json", 6),
+    "rustfs": probe_http("http://172.16.0.1:9000/minio/health/live", 3),
+    "github": probe_http("https://github.com/", 6),
+    "cargoHome": os.environ.get("CARGO_HOME", ""),
+    "swapActive": len(swap_lines) > 0,
+    "dataFreeBytes": du.free if du else 0,
+}))
+PY
+"#;
+    match exec_vm_impl(&state, &vm.id, cmd, false).await {
+        Ok((_, r)) if r["exitCode"].as_i64().unwrap_or(-1) == 0 => {
+            let parsed: Value = serde_json::from_str(r["stdout"].as_str().unwrap_or("{}").trim())
+                .unwrap_or_else(|_| json!({ "raw": r["stdout"] }));
+            (StatusCode::OK, Json(json!({ "vmId": vm.id, "checks": parsed })))
+        }
+        Ok((_, r)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": "netcheck failed", "detail": r }))),
+        Err((c, b)) => (c, Json(b)),
+    }
+}
+
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let active_vms = match state.runtime {
         Some(ref rt) => rt.active_count().await,
@@ -760,7 +1057,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.4",
+        "api_version": "2.5",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
@@ -1012,6 +1309,8 @@ struct CreateVmRequest {
 struct ListVmsQuery {
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -1038,6 +1337,7 @@ async fn list_vms(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let filter_owner = q.owner.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let filter_label = q.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let now = Utc::now();
     let items: Vec<Value> = vms
         .into_iter()
@@ -1046,6 +1346,13 @@ async fn list_vms(
             filter_owner
                 .map(|o| vm.owner.as_deref() == Some(o))
                 .unwrap_or(true)
+        })
+        .filter(|vm| match filter_label {
+            None => true,
+            Some(spec) => match spec.split_once('=') {
+                Some((k, v)) => vm.labels.get(k.trim()).map(|x| x == v.trim()).unwrap_or(false),
+                None => vm.labels.contains_key(spec),
+            },
         })
         .map(|vm| {
             let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
@@ -1770,7 +2077,7 @@ async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(
 }
 
 async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> Result<(StatusCode, Value), (StatusCode, Value)> {
-    exec_vm_with_options(state, id, cmd, is_build, false, None, false).await
+    exec_vm_with_options_idem(state, id, cmd, is_build, false, None, false, None).await
 }
 
 async fn exec_vm_with_options(
@@ -1781,6 +2088,20 @@ async fn exec_vm_with_options(
     is_async: bool,
     timeout_secs: Option<u64>,
     detach: bool,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    exec_vm_with_options_idem(state, id, cmd, is_build, is_async, timeout_secs, detach, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_vm_with_options_idem(
+    state: &AppState,
+    id: &str,
+    cmd: &str,
+    is_build: bool,
+    is_async: bool,
+    timeout_secs: Option<u64>,
+    detach: bool,
+    idem_key: Option<String>,
 ) -> Result<(StatusCode, Value), (StatusCode, Value)> {
     let vm = match state.store.get_vm(id).await {
         Ok(Some(v)) => v,
@@ -1793,6 +2114,38 @@ async fn exec_vm_with_options(
     let exec_id = format!("ex-{}", &Uuid::new_v4().simple().to_string()[..12]);
 
     if is_async {
+        let req_hash = request_hash(&format!("async|{}|{is_build}|{timeout_secs:?}|{cmd}", vm.id));
+        if let Some(ref key) = idem_key {
+            match state.store.find_idempotent_operation(key, &req_hash).await {
+                Ok(Some(existing)) => {
+                    let cur_status = state
+                        .store
+                        .get_exec_task(&existing.resource_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|t| t.status)
+                        .unwrap_or_else(|| "queued".to_string());
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        json!({
+                            "taskId": existing.resource_id,
+                            "vmId": vm.id,
+                            "status": cur_status,
+                            "idempotentReplay": true
+                        }),
+                    ));
+                }
+                Err(StoreError::IdempotencyConflict) => {
+                    return Err((StatusCode::CONFLICT, json!({ "error": "idempotency_conflict" })));
+                }
+                Err(e) => {
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+                }
+                Ok(None) => {}
+            }
+        }
+
         let now = Utc::now();
         let task_id = format!("task-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let task_rec = ExecTaskRecord {
@@ -1818,6 +2171,19 @@ async fn exec_vm_with_options(
             .insert_exec_task(&task_rec)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+        if let Some(key) = idem_key {
+            let op = OperationRecord {
+                id: format!("op-{}", Uuid::new_v4().simple()),
+                idempotency_key: Some(key),
+                request_hash: req_hash,
+                resource_id: task_id.clone(),
+                kind: "exec_async".into(),
+                status: "queued".into(),
+                result_json: None,
+                created_at: now,
+            };
+            let _ = state.store.insert_operation(&op).await;
+        }
         emit_event(state, "task_queued", json!({ "task_id": task_id, "vm_id": vm.id, "exec_id": exec_id }));
 
         let bg_state = state.clone();
@@ -1842,8 +2208,12 @@ async fn exec_vm_with_options(
             emit_event(&bg_state, "task_running", json!({ "task_id": bg_task_id, "vm_id": bg_vm_id }));
 
             let (status, exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
+                // POSIX tee to /tmp/boxd-logs/<task_id>.{out,err} so GET /v1/tasks/:id/log?offset= works live while running.
+                let wrapped = format!(
+                    "_bd=/tmp/boxd-logs; mkdir -p \"$_bd\"; _bo=\"$_bd/{bg_task_id}.out\"; _be=\"$_bd/{bg_task_id}.err\"; : >\"$_bo\"; : >\"$_be\"; ( {bg_cmd} ) >\"$_bo\" 2>\"$_be\"; _brc=$?; head -c 524288 \"$_bo\"; head -c 524288 \"$_be\" >&2; rm -f \"$_bo\" \"$_be\"; exit $_brc"
+                );
                 let req = GuestExecRequest {
-                    cmd: bg_cmd.clone(),
+                    cmd: wrapped,
                     workdir: None,
                     exec_id: Some(bg_exec_id.clone()),
                     timeout_secs,
@@ -2095,6 +2465,96 @@ async fn get_task(
     match get_task_impl(&state, &task_id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
+}
+
+#[derive(Deserialize)]
+struct TaskLogQuery {
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_read_limit")]
+    limit: usize,
+    #[serde(default = "default_log_stream")]
+    stream: String,
+}
+
+fn default_log_stream() -> String {
+    "stdout".to_string()
+}
+
+async fn get_task_log(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Query(q): Query<TaskLogQuery>,
+) -> impl IntoResponse {
+    let task = match state.store.get_exec_task(&task_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &task.vm_id, "read").await {
+        return (c, Json(b));
+    }
+    let lim = q.limit.clamp(1, 524_288);
+    let is_stderr = q.stream.eq_ignore_ascii_case("stderr");
+    let stream_name = if is_stderr { "stderr" } else { "stdout" };
+
+    // While running with a real runtime, read live bytes directly from /tmp/boxd-logs/<task_id>.{out,err}.
+    if task.status == "running" && state.runtime.is_some() {
+        let ext = if is_stderr { "err" } else { "out" };
+        let path = format!("/tmp/boxd-logs/{}.{}", task.id, ext);
+        let cmd = format!(
+            "python3 -c \"import json,os; p='{path}'; sz=os.path.getsize(p) if os.path.isfile(p) else 0; f=open(p,'rb') if sz else None; d=(f.seek({}), f.read({}))[1] if f else b''; print(json.dumps({{'totalBytes':sz,'content':d.decode('utf-8','replace')}}))\"",
+            q.offset, lim
+        );
+        if let Ok((_, r)) = exec_vm_impl(&state, &task.vm_id, &cmd, false).await {
+            if r["exitCode"].as_i64() == Some(0) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(r["stdout"].as_str().unwrap_or("{}").trim()) {
+                    let total = parsed["totalBytes"].as_u64().unwrap_or(0) as usize;
+                    let content = parsed["content"].as_str().unwrap_or("");
+                    let next_offset = (q.offset + content.len()).min(total);
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "taskId": task.id,
+                            "vmId": task.vm_id,
+                            "status": task.status,
+                            "stream": stream_name,
+                            "live": true,
+                            "offset": q.offset,
+                            "nextOffset": next_offset,
+                            "totalBytes": total,
+                            "eof": false,
+                            "content": content,
+                        })),
+                    );
+                }
+            }
+        }
+    }
+
+    // Fallback / terminal state: serve byte slice from persisted SQLite task output.
+    let buf = if is_stderr { task.stderr.as_bytes() } else { task.stdout.as_bytes() };
+    let total = buf.len();
+    let start = q.offset.min(total);
+    let end = (start + lim).min(total);
+    let content = String::from_utf8_lossy(&buf[start..end]).into_owned();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "taskId": task.id,
+            "vmId": task.vm_id,
+            "status": task.status,
+            "stream": stream_name,
+            "live": false,
+            "offset": start,
+            "nextOffset": end,
+            "totalBytes": total,
+            "eof": end >= total && task.status != "running" && task.status != "queued",
+            "content": content,
+        })),
+    )
 }
 
 async fn cancel_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode, Value), (StatusCode, Value)> {
@@ -2387,7 +2847,11 @@ async fn exec_vm(
     if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "exec").await {
         return (c, Json(b));
     }
-    match exec_vm_with_options(
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match exec_vm_with_options_idem(
         &state,
         &id,
         &req.cmd,
@@ -2395,6 +2859,7 @@ async fn exec_vm(
         req.is_async,
         req.timeout_secs,
         req.detach,
+        idem_key,
     )
     .await
     {
@@ -3890,6 +4355,89 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = raw_http(&base, "GET", "/v1/vms", &scoped_a, "").await;
         assert_eq!(code, 401);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v25_label_filter_upload_resume_async_idempotency_log_offset_and_netcheck() {
+        let (base, dir) = spawn_test_server().await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        let (code, out1) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"demo","name":"u-a","labels":{"task":"r271","env":"dev"}}"#).await;
+        assert_eq!(code, 202);
+        let vm_a = serde_json::from_str::<Value>(&out1).unwrap()["vmId"].as_str().unwrap().to_string();
+        let (code, _) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"demo","name":"u-b","labels":{"task":"r272"}}"#).await;
+        assert_eq!(code, 202);
+
+        // 1. Label filter (key=value and key-only)
+        let (code, lf) = raw_http(&base, "GET", "/v1/vms?label=task=r271", &auth, "").await;
+        assert_eq!(code, 200);
+        let arr = serde_json::from_str::<Value>(&lf).unwrap()["vms"].as_array().unwrap().clone();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["vmId"], vm_a);
+        let (code, lk) = raw_http(&base, "GET", "/v1/vms?label=env", &auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&lk).unwrap()["vms"].as_array().unwrap().len(), 1);
+
+        // 2. Async exec Idempotency-Key replay + conflict + incremental log offset
+        let idem_exec = [
+            ("Authorization", "Bearer test-secret"),
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "exec-idem-1"),
+        ];
+        let (code, ex1) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/exec"), &idem_exec, r#"{"cmd":"echo hello-v25","async":true}"#).await;
+        assert_eq!(code, 202);
+        let task_id = serde_json::from_str::<Value>(&ex1).unwrap()["taskId"].as_str().unwrap().to_string();
+
+        let (code, ex2) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/exec"), &idem_exec, r#"{"cmd":"echo hello-v25","async":true}"#).await;
+        assert_eq!(code, 202);
+        let ex2_v: Value = serde_json::from_str(&ex2).unwrap();
+        assert_eq!(ex2_v["idempotentReplay"], true);
+        assert_eq!(ex2_v["taskId"], task_id);
+
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/exec"), &idem_exec, r#"{"cmd":"echo different","async":true}"#).await;
+        assert_eq!(code, 409);
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (code, log1) = raw_http(&base, "GET", &format!("/v1/tasks/{task_id}/log?offset=0&limit=7"), &auth, "").await;
+        assert_eq!(code, 200);
+        let log1_v: Value = serde_json::from_str(&log1).unwrap();
+        assert_eq!(log1_v["content"], "[queued");
+        assert_eq!(log1_v["nextOffset"], 7);
+        let (code, log2) = raw_http(&base, "GET", &format!("/v1/tasks/{task_id}/log?offset=7&limit=200"), &auth, "").await;
+        assert_eq!(code, 200);
+        let log2_v: Value = serde_json::from_str(&log2).unwrap();
+        assert!(log2_v["content"].as_str().unwrap().contains("hello-v25"));
+        assert_eq!(log2_v["eof"], true);
+
+        // 3. Raw upload, bundle validation, fetch validation, upload status (empty in test)
+        let (code, raw_r) = raw_http(&base, "PUT", &format!("/v1/vms/{vm_a}/files/raw?path=/data/workspace/bin.dat"), &auth, "rawbytes123").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&raw_r).unwrap()["bytes"], 11);
+
+        let (code, _) = raw_http(&base, "PUT", &format!("/v1/vms/{vm_a}/files/raw?path=/etc/passwd"), &auth, "nope").await;
+        assert_eq!(code, 400);
+
+        let (code, b_r) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/files/bundle?dest=/data/workspace/sub"), &auth, "fakegz").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&b_r).unwrap()["dest"], "/data/workspace/sub");
+
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/files/fetch"), &auth, r#"{"url":"file:///etc/passwd","path":"/data/workspace/a"}"#).await;
+        assert_eq!(code, 400);
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/files/fetch"), &auth, r#"{"url":"https://example.com/a.tgz","path":"/data/workspace/a.tgz","sha256":"bad"}"#).await;
+        assert_eq!(code, 400);
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm_a}/files/fetch"), &auth, r#"{"url":"https://example.com/a.tgz","path":"/data/workspace/a.tgz"}"#).await;
+        assert_eq!(code, 200);
+
+        let (code, us) = raw_http(&base, "GET", &format!("/v1/vms/{vm_a}/files/uploads/missing-up"), &auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&us).unwrap()["partsCount"], 0);
+
+        // 4. Netcheck endpoint (mock)
+        let (code, nc) = raw_http(&base, "GET", &format!("/v1/vms/{vm_a}/netcheck"), &auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&nc).unwrap()["ok"], true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

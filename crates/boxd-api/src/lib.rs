@@ -167,7 +167,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.2",
+        "api_version": "2.3",
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
@@ -337,7 +337,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.2",
+        "api_version": "2.3",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),

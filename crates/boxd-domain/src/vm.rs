@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -67,6 +69,10 @@ pub struct VmRecord {
     pub vcpus: u32,
     pub mem_mib: u32,
     pub volume_path: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     pub last_active_at: DateTime<Utc>,
     pub last_started_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,

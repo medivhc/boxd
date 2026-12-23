@@ -1,33 +1,47 @@
 # `boxd` REST API、`cred-proxy`、SSE 与 MCP 参考手册
 
 > 默认控制面地址：`http://127.0.0.1:7420`（L1 回环；Nexus 服务 `boxd-l1/boxd-api`）。  
-> 鉴权头：`Authorization: Bearer <BOXD_API_TOKEN>` 或 `X-API-Key: <BOXD_API_TOKEN>`（常量时间比对）。
+> 鉴权头：`Authorization: Bearer <token>` 或 `X-API-Key: <token>`（支持主静态令牌 `BOXD_API_TOKEN`，以及由主令牌签发的短期受限子令牌 **`bxd_...`**，仅存 SHA-256 哈希）。
 
 ## 1. 公开端点（无需鉴权）
 
 | 方法 | 路径 | 说明 | 关键返回字段 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.3"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
-| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.3"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.4"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.4"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
 | `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
 
-## 2. 受保护 REST 端点（需要 `BOXD_API_TOKEN`）
+## 2. 受保护 REST 端点（主令牌 `BOXD_API_TOKEN` 或受限子令牌 `bxd_...`）
 
-### 2.1 项目配方与异步预热
+### 2.0 多会话受限子令牌（v2.4，仅主令牌可管理）
 
 | 方法 | 路径 | 请求体 | 成功状态 | 返回说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `GET` | `/v1/projects` | - | `200` | `{ "projects": [{ "id", "repo_url", "last_fingerprint" }] }` |
-| `POST` | `/v1/projects` | `{ "spec_toml": "..." }` | `200` | 校验并写入 SQLite（要求 `workdir == "/data/workspace"`） |
+| `POST` | `/v1/tokens` | `{ "label", "owner?", "project_id?", "allowed_vm_ids?", "scopes?", "ttl_secs?" }` | `201` | 签发 `bxd_...` 子令牌（明文仅返回一次，库内仅存 SHA-256）；默认 `scopes=["*"]`（支持 `read`/`exec`/`write`/`delete`/`*`） |
+| `GET` | `/v1/tokens` | - | `200` | 列出所有子令牌元数据（不含明文与哈希） |
+| `DELETE` | `/v1/tokens/:id` | - | `200` | 立即吊销子令牌（后续请求返回 `401`） |
+
+> **隔离语义**：子令牌访问非本人/非项目/非白名单 VM 时一律返回 `403`（且忽略 `X-Override-Owner`）；不能签发子令牌、改项目配方、改全局 SSH Pin 或订阅 `/v1/events/stream`。主令牌请求若带 `X-Boxd-Owner` 且目标 VM 属于其他会话，返回 `409 Conflict`（显式传 `X-Override-Owner: 1` 可接管）。
+
+### 2.1 项目配方、预热与原子编号（v2.4）
+
+| 方法 | 路径 | 请求体 | 成功状态 | 返回说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| `GET` | `/v1/projects` | - | `200` | `{ "projects": [{ "id", "repo_url", "last_fingerprint" }] }`（子令牌自动按绑定项目过滤） |
+| `POST` | `/v1/projects` | `{ "spec_toml": "..." }` | `200` | 仅主令牌；校验并写入 SQLite（要求 `workdir == "/data/workspace"`） |
 | `POST` | `/v1/projects/:id/warmup` | `{}` | `202` | 返回 `{ "operationId", "projectId", "status": "accepted" }`；后台拉起 Warmup L2（自动 `unset SCCACHE_S3_NO_CREDENTIALS`），执行 `warmup.steps` → `sync` + `fsfreeze` → `btrfs` 快照 |
+| `GET` | `/v1/projects/:id/counters` | - | `200` | 列出该项目下所有原子编号计数器 |
+| `GET` | `/v1/projects/:id/counters/:name` | - | `200` | 查看指定计数器当前值（未初始化返回 `0`） |
+| `POST` | `/v1/projects/:id/counters/:name/next` | 可选 `{ "prefix": "R", "min_value": 272 }` | `200` | 原子递增并返回 `{ "projectId", "name", "value", "formatted": "R272", "updatedAt" }`（杜绝多会话 `R` 编号撞号） |
+| `PUT` | `/v1/projects/:id/counters/:name` | `{ "value": 300, "force": false }` | `200` | 设置/抬高计数器下限（回退需主令牌 + `force: true`，否则 `409`） |
 | `GET` | `/v1/operations/:id` | - | `200` | 返回 `OperationRecord`（`status`: `accepted` / `running` / `succeeded` / `failed`, `result_json`） |
 
 ### 2.2 沙箱生命周期
 
 | 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `GET` | `/v1/vms` | - | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "vm": VmRecord, "remaining_cooldown_secs" }] }`（同时保留顶层兼容字段与嵌套对象） |
-| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?" }` | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（L1 现网 `24`）稀疏卷；支持开机后执行幂等 `setup_cmd` |
+| `GET` | `/v1/vms` | 查询参数 `owner?` | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "owner", "labels", "vm": VmRecord, "remaining_cooldown_secs" }] }`（子令牌强制仅返回授权范围内 VM） |
+| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`, `X-Boxd-Owner`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?", "owner?", "labels?" }` | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（L1 现网 `24`）稀疏卷；支持开机后执行幂等 `setup_cmd` 及会话归属标签 |
 | `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
 | `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
 | `GET` | `/v1/vms/:id/snapshots` | - | `200` | `{ "snapshots": [SnapshotRecord] }` |
@@ -79,7 +93,7 @@
 
 状态码：`400` 非 `https://` 或非法 host；`401` 无效或已吊销令牌；`403` 域名或路径不在白名单；`502` 上游 curl 失败。
 
-## 4. MCP JSON-RPC 工具参考（21 个，全量含 `inputSchema`）
+## 4. MCP JSON-RPC 工具参考（22 个，全量含 `inputSchema`）
 
 端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`（返回完整 JSON Schema `inputSchema`）、`tools/call`。  
 > **错误处理约定**：遵循 JSON-RPC 2.0，错误返回 HTTP `200` 且包含顶层 `"error": { "code", "message" }`（无 `"result"`），客户端请**优先判断 `error` 字段**。
@@ -87,7 +101,8 @@
 | 工具名 | 必填参数 | 可选参数 | 行为 |
 | :--- | :--- | :--- | :--- |
 | `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线并更新 `last_fingerprint` |
-| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd` | 创建或克隆预热快照获得隔离 L2（支持 `setup_cmd`） |
+| `project_counter_next` | `project_id`, `name` | `prefix`, `min_value` | 原子分配项目递增编号（如 `R272`），防多会话撞号 |
+| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd`, `owner`, `labels` | 创建或克隆预热快照获得隔离 L2（支持 `setup_cmd` 与会话归属标签） |
 | `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork |
 | `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
 | `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长任务 |

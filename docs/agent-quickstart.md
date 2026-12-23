@@ -148,7 +148,7 @@ export BOXD_API_TOKEN="<由用户提供>"
   - **自动 `4 GiB` Swap**：当内存 `<= 4.5 GiB` 且 `/data` 可用 `>= 10 GiB` 时自动创建并启用 `/data/.boxd-swapfile`，避免 `rustc` 链接阶段 OOM `signal 9`。
   - **当前默认 `/data` 稀疏盘**：`24 GiB`（`BOXD_VOLUME_SIZE_GIB=24`）。
 - **根文件系统 `/` 是只读的**：所有代码与构建产物请放在 `/data/workspace` 下。
-- **可用 MCP 工具（21/21 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`（免 shell 引号踩坑），以及 `sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **可用 MCP 工具（22/22 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `project_counter_next`（原子分配 `R` 编号防撞号），以及 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`、`sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
 - **v2.2 可靠性保证**：`exec` 自动刷新活跃度并对 `paused`/`stopped` VM 透明唤醒；内存快照恢复自动校准 UTC 时钟（`clockSynced: true`）；磁盘快照自动执行 `sync` + `fsfreeze`（`synced: true`，回滚不丢文件）；SQLite 已开启 WAL 模式；**注意**：MCP 错误以标准 JSON-RPC `{ "error": { "code", "message" } }` 返回（HTTP `200`），客户端务必先检查 `resp.get("error")` 再读取 `resp.get("result")`。
 - **`sccache 0.21.0` 共享缓存说明**：本项目已验证使用 **`SCCACHE_S3_KEY_PREFIX=medivhc-nexus-next/`** 可命中 `rustfs:9000/boxd-sccache` 中预热的 87+ 对象；普通沙箱为 `SCCACHE_S3_RW_MODE=READ_ONLY`（防投毒，禁止写入）。
 
@@ -243,7 +243,38 @@ curl -fsS "$BOXD_API_URL/v1/tasks/$TASK_ID" -H "Authorization: Bearer $BOXD_API_
 | 保活租约 | `PUT /v1/vms/$VM_ID/activity-leases/<task_id>` `{"ttl_seconds":3600}` | 防止后台 60s 巡检器在空闲 30m 后休眠 |
 | 查看日志 | `GET /v1/vms/$VM_ID/logs?limit=20` | VM 删除后仍可读取最近 200 条记录 |
 
-### 4.6 安全调用 GitHub 等外部 API（零泄露模式）
+### 4.6 多会话共享宿主机隔离约定（v2.4 必读）
+
+当多个 Agent 会话在同一台云主机/开发机上并行使用 `boxd` 时，请同时做好 **服务端硬隔离（v2.4）** 与 **客户端约定**：
+
+1. **优先使用 `nexus run` 动态端口，避免抢占 `7420`/`2222`**：
+   ```bash
+   # 每个会话自动获配独立临时本地端口，退出自动释放；SSH 走用户名路由 <vm_id>@127.0.0.1
+   nexus run --use boxd-l1/boxd-api -- sh -c 'curl -fsS -H "Authorization: Bearer $BOXD_API_TOKEN" "$BOXD_API_URL/v1/health"'
+   ```
+2. **使用 `owner` 归属标签或受限子令牌 `bxd_...` 防止误删/越权**：
+   - **轻量防误操作（主令牌 + `X-Boxd-Owner`）**：建机时传 `"owner": "<会话ID>"`（或头 `X-Boxd-Owner: <会话ID>`），后续 `GET /v1/vms?owner=<会话ID>` 仅看自己；若带不同 `X-Boxd-Owner` 误碰他人 VM，控制面返回 **`409 Conflict`**（显式 `X-Override-Owner: 1` 才可接管）。
+   - **权限级隔离（管理员预签发子令牌 `bxd_...`）**：
+     ```bash
+     # 由管理员用主令牌签发，明文仅返回一次，库内仅存 SHA-256
+     curl -fsS -X POST "$BOXD_API_URL/v1/tokens" \
+       -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
+       -d '{"label":"sess-a","owner":"sess-a","project_id":"medivhc-nexus-next","ttl_secs":86400}'
+     # 回收时立即吊销（后续请求 401）：
+     curl -fsS -X DELETE "$BOXD_API_URL/v1/tokens/<tok_id>" -H "Authorization: Bearer $BOXD_API_TOKEN"
+     ```
+     子令牌只能看到并操作自己的 VM（越权一律 `403`，忽略 `X-Override-Owner`），不能签发新令牌或修改全局 SSH Pin。
+3. **并行任务编号使用原子计数器，避免撞号（如 `R271` 冲突）**：
+   ```bash
+   # min_value 可传入当前 GitHub main 最大号 + 1 作为初始下限；返回 {"value":272,"formatted":"R272"}
+   curl -fsS -X POST "$BOXD_API_URL/v1/projects/medivhc-nexus-next/counters/R/next" \
+     -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"prefix":"R","min_value":272}'
+   ```
+   （MCP 等价工具：`project_counter_next`。）
+4. **客户端云主机本地卫生**：各会话使用独立仓库克隆或 `git worktree`；禁止广谱 `pkill -f nexus`（避免误杀共享 `nexus daemon` 或其他会话转发），只按 PID 清理自己启动的进程。
+
+### 4.7 安全调用 GitHub 等外部 API（零泄露模式）
 
 **不要**把真实 GitHub PAT 放进 L2 环境变量或文件里！改用 `boxd-cred-proxy`：
 

@@ -1,15 +1,16 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response, Sse, sse::Event},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use boxd_domain::{
     project::ProjectSpec,
@@ -20,7 +21,9 @@ use boxd_foundation::cred_proxy::{CredentialProxy, ProxyDecision};
 use boxd_foundation::guest_client::GuestExecRequest;
 use boxd_foundation::runtime::FirecrackerManager;
 use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
-use boxd_store::{BoxdStore, ExecTaskRecord, OperationRecord, SnapshotRecord, StoreError};
+use boxd_store::{
+    ApiTokenRecord, BoxdStore, ExecTaskRecord, OperationRecord, SnapshotRecord, StoreError,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,8 +46,19 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/v1/tokens", get(list_api_tokens).post(create_api_token))
+        .route("/v1/tokens/:id", delete(revoke_api_token))
         .route("/v1/projects", get(list_projects).post(upsert_project))
         .route("/v1/projects/:id/warmup", post(warmup_project))
+        .route("/v1/projects/:id/counters", get(list_project_counters))
+        .route(
+            "/v1/projects/:id/counters/:name",
+            get(get_project_counter).put(set_project_counter),
+        )
+        .route(
+            "/v1/projects/:id/counters/:name/next",
+            post(next_project_counter),
+        )
         .route("/v1/operations/:id", get(get_operation))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/:id", get(get_vm).delete(delete_vm))
@@ -83,9 +97,173 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[derive(Debug, Clone)]
+pub enum AuthPrincipal {
+    Admin,
+    Scoped(ApiTokenRecord),
+}
+
+impl AuthPrincipal {
+    fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Scoped(tok) => tok
+                .scopes
+                .iter()
+                .any(|s| s == "*" || s.eq_ignore_ascii_case(scope)),
+        }
+    }
+
+    fn bound_owner(&self) -> Option<&str> {
+        match self {
+            Self::Admin => None,
+            Self::Scoped(tok) => tok.owner.as_deref(),
+        }
+    }
+
+    fn bound_project(&self) -> Option<&str> {
+        match self {
+            Self::Admin => None,
+            Self::Scoped(tok) => tok.project_id.as_deref(),
+        }
+    }
+
+    fn vm_allowed(&self, vm: &VmRecord) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Scoped(tok) => {
+                if let Some(ref p) = tok.project_id {
+                    if &vm.project_id != p {
+                        return false;
+                    }
+                }
+                if let Some(ref o) = tok.owner {
+                    if vm.owner.as_deref() != Some(o.as_str()) {
+                        return false;
+                    }
+                }
+                if !tok.allowed_vm_ids.is_empty()
+                    && !tok.allowed_vm_ids.iter().any(|x| x == &vm.id || x == &vm.name)
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
+fn require_admin(principal: &AuthPrincipal) -> Result<(), (StatusCode, Value)> {
+    if principal.is_admin() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            json!({ "error": "admin master token required" }),
+        ))
+    }
+}
+
+fn check_project_access(
+    principal: &AuthPrincipal,
+    project_id: &str,
+    scope: &str,
+) -> Result<(), (StatusCode, Value)> {
+    if !principal.has_scope(scope) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({ "error": format!("token missing required scope: {scope}") }),
+        ));
+    }
+    if let Some(bound) = principal.bound_project() {
+        if bound != project_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                json!({ "error": "token not allowed for this project", "projectId": project_id }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_owner_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-boxd-owner")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_override_owner(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-override-owner")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn check_vm_access(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    headers: &HeaderMap,
+    vm_id_or_name: &str,
+    scope: &str,
+) -> Result<VmRecord, (StatusCode, Value)> {
+    if !principal.has_scope(scope) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({ "error": format!("token missing required scope: {scope}") }),
+        ));
+    }
+    let vm = match state.store.get_vm(vm_id_or_name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    };
+    if !principal.vm_allowed(&vm) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "token not allowed to access this VM",
+                "vmId": vm.id,
+                "vmOwner": vm.owner,
+                "projectId": vm.project_id
+            }),
+        ));
+    }
+    // Anti-collision guardrail for callers declaring X-Boxd-Owner (even with master token).
+    if principal.is_admin() {
+        if let Some(caller) = extract_owner_header(headers) {
+            if let Some(ref vm_owner) = vm.owner {
+                if !vm_owner.is_empty() && vm_owner != &caller && !extract_override_owner(headers) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        json!({
+                            "error": "vm owned by another session",
+                            "vmId": vm.id,
+                            "vmOwner": vm_owner,
+                            "callerOwner": caller,
+                            "hint": "pass X-Override-Owner: 1 to explicitly override"
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(vm)
+}
+
+fn token_sha256_hex(raw: &str) -> String {
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
 async fn bearer_auth(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let headers = req.headers();
@@ -95,11 +273,249 @@ async fn bearer_auth(
         .and_then(|s| s.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
 
-    match token {
-        Some(t) if constant_time_eq(t.as_bytes(), state.auth_token.as_bytes()) => {
-            Ok(next.run(req).await)
+    let Some(t) = token else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    if constant_time_eq(t.as_bytes(), state.auth_token.as_bytes()) {
+        req.extensions_mut().insert(AuthPrincipal::Admin);
+        return Ok(next.run(req).await);
+    }
+
+    if t.starts_with("bxd_") {
+        let hash = token_sha256_hex(t);
+        if let Ok(Some(tok)) = state.store.find_active_api_token_by_hash(&hash).await {
+            req.extensions_mut().insert(AuthPrincipal::Scoped(tok));
+            return Ok(next.run(req).await);
         }
-        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+// --- Scoped API Token management (Admin-only, v2.4) ---
+
+#[derive(Deserialize)]
+struct CreateApiTokenRequest {
+    label: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    allowed_vm_ids: Vec<String>,
+    #[serde(default = "default_scopes")]
+    scopes: Vec<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+fn default_scopes() -> Vec<String> {
+    vec!["*".into()]
+}
+
+async fn create_api_token(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<CreateApiTokenRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    let label = req.label.trim();
+    if label.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "label must not be empty" })));
+    }
+    let now = Utc::now();
+    let expires_at = req
+        .ttl_secs
+        .filter(|&s| s > 0)
+        .map(|s| now + chrono::Duration::seconds(s));
+    let id = format!("tok-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let raw_token = format!("bxd_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = token_sha256_hex(&raw_token);
+    let rec = ApiTokenRecord {
+        id: id.clone(),
+        label: label.to_string(),
+        owner: req.owner.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        project_id: req.project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        allowed_vm_ids: req.allowed_vm_ids,
+        scopes: if req.scopes.is_empty() { default_scopes() } else { req.scopes },
+        expires_at,
+        revoked_at: None,
+        created_at: now,
+    };
+    if let Err(e) = state.store.insert_api_token(&rec, &token_hash).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+    emit_event(&state, "api_token_created", json!({ "id": rec.id, "label": rec.label, "owner": rec.owner }));
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "id": rec.id,
+            "token": raw_token,
+            "label": rec.label,
+            "owner": rec.owner,
+            "project_id": rec.project_id,
+            "allowed_vm_ids": rec.allowed_vm_ids,
+            "scopes": rec.scopes,
+            "expires_at": rec.expires_at,
+            "created_at": rec.created_at,
+            "warning": "Store this token securely; plaintext is returned only once."
+        })),
+    )
+}
+
+async fn list_api_tokens(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    match state.store.list_api_tokens().await {
+        Ok(tokens) => (StatusCode::OK, Json(json!({ "tokens": tokens }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn revoke_api_token(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    match state.store.revoke_api_token(&id).await {
+        Ok(true) => {
+            emit_event(&state, "api_token_revoked", json!({ "id": id }));
+            (StatusCode::OK, Json(json!({ "id": id, "revoked": true })))
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "active token not found" }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+// --- Atomic Project Counters (v2.4) ---
+
+#[derive(Deserialize, Default)]
+struct NextCounterRequest {
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    min_value: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SetCounterRequest {
+    value: i64,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn list_project_counters(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(err) = check_project_access(&principal, &id, "read") {
+        return (err.0, Json(err.1));
+    }
+    match state.store.list_project_counters(&id).await {
+        Ok(counters) => (StatusCode::OK, Json(json!({ "projectId": id, "counters": counters }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn get_project_counter(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((id, name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(err) = check_project_access(&principal, &id, "read") {
+        return (err.0, Json(err.1));
+    }
+    match state.store.get_project_counter(&id, &name).await {
+        Ok(Some(c)) => (StatusCode::OK, Json(json!(c))),
+        Ok(None) => (StatusCode::OK, Json(json!({ "project_id": id, "name": name, "value": 0 }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn next_project_counter_impl(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    project_id: &str,
+    name: &str,
+    prefix: Option<&str>,
+    min_value: Option<i64>,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    check_project_access(principal, project_id, "write")?;
+    if !is_safe_segment(project_id) || !is_safe_segment(name) {
+        return Err((StatusCode::BAD_REQUEST, json!({ "error": "invalid project_id or counter name" })));
+    }
+    match state.store.next_project_counter(project_id, name, min_value).await {
+        Ok(rec) => {
+            let formatted = match prefix {
+                Some(p) if !p.is_empty() => format!("{p}{}", rec.value),
+                _ => rec.value.to_string(),
+            };
+            emit_event(
+                state,
+                "project_counter_allocated",
+                json!({ "project_id": project_id, "name": name, "value": rec.value, "owner": principal.bound_owner() }),
+            );
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "projectId": rec.project_id,
+                    "name": rec.name,
+                    "value": rec.value,
+                    "formatted": formatted,
+                    "updatedAt": rec.updated_at.to_rfc3339(),
+                }),
+            ))
+        }
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn next_project_counter(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((id, name)): Path<(String, String)>,
+    body: Option<Json<NextCounterRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match next_project_counter_impl(&state, &principal, &id, &name, req.prefix.as_deref(), req.min_value).await {
+        Ok((code, b)) | Err((code, b)) => (code, Json(b)),
+    }
+}
+
+async fn set_project_counter(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<SetCounterRequest>,
+) -> impl IntoResponse {
+    if req.force {
+        if let Err(err) = require_admin(&principal) {
+            return (err.0, Json(err.1));
+        }
+    } else if let Err(err) = check_project_access(&principal, &id, "write") {
+        return (err.0, Json(err.1));
+    }
+    if req.value < 0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "value must be >= 0" })));
+    }
+    match state.store.set_project_counter(&id, &name, req.value, req.force).await {
+        Ok(rec) => (StatusCode::OK, Json(json!(rec))),
+        Err(StoreError::OperationConflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "refusing to lower counter without admin force=true" })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 
@@ -167,19 +583,20 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.3",
+        "api_version": "2.4",
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
 
 async fn pause_vm_api(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
     };
     if let Some(ref rt) = state.runtime {
         if let Some(api) = rt.api_client_for(&vm.id).await {
@@ -195,12 +612,13 @@ async fn pause_vm_api(
 
 async fn unpause_vm_api(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
     };
     if let Some(ref rt) = state.runtime {
         if let Some(api) = rt.api_client_for(&vm.id).await {
@@ -226,6 +644,8 @@ struct ChunkQuery {
 
 async fn put_vm_file_chunk(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ChunkQuery>,
     body: axum::body::Bytes,
@@ -233,10 +653,8 @@ async fn put_vm_file_chunk(
     if !is_safe_segment(&id) || !is_safe_segment(&q.upload_id) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id or upload_id" })));
     }
-    match state.store.get_vm(&id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
     }
     let dir = PathBuf::from(format!("/var/lib/boxd/uploads/{id}/{}", q.upload_id));
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -258,11 +676,16 @@ struct CommitUploadRequest {
 
 async fn commit_vm_file_chunks(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<CommitUploadRequest>,
 ) -> impl IntoResponse {
     if !is_safe_segment(&id) || !is_safe_segment(&req.upload_id) || !is_safe_segment(&req.dest_name) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id, upload_id, or dest_name" })));
+    }
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
     }
     if req.total_chunks == 0 {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "total_chunks must be > 0" })));
@@ -337,7 +760,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.3",
+        "api_version": "2.4",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
@@ -351,7 +774,10 @@ struct UpsertProjectRequest {
     spec_toml: String,
 }
 
-async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
+async fn list_projects(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<Json<Value>, StatusCode> {
     let rows = state
         .store
         .list_projects()
@@ -359,6 +785,7 @@ async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Sta
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let items: Vec<Value> = rows
         .into_iter()
+        .filter(|(id, _, _)| principal.bound_project().map(|b| b == id).unwrap_or(true))
         .map(|(id, repo_url, fp)| json!({ "id": id, "repo_url": repo_url, "last_fingerprint": fp }))
         .collect();
     Ok(Json(json!({ "projects": items })))
@@ -366,8 +793,12 @@ async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Sta
 
 async fn upsert_project(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<UpsertProjectRequest>,
 ) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
     let spec = match ProjectSpec::from_toml_str(&req.spec_toml) {
         Ok(s) => s,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
@@ -547,8 +978,12 @@ async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, 
 
 async fn warmup_project(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_project_access(&principal, &id, "write") {
+        return (err.0, Json(err.1));
+    }
     match warmup_project_impl(&state, &id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -567,6 +1002,16 @@ struct CreateVmRequest {
     mem_mib: u32,
     #[serde(default)]
     setup_cmd: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ListVmsQuery {
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -579,15 +1024,29 @@ fn default_mem_mib() -> u32 {
     2048
 }
 
-async fn list_vms(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
+async fn list_vms(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<ListVmsQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    if !principal.has_scope("read") {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let vms = state
         .store
         .list_vms()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let filter_owner = q.owner.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let now = Utc::now();
     let items: Vec<Value> = vms
         .into_iter()
+        .filter(|vm| principal.vm_allowed(vm))
+        .filter(|vm| {
+            filter_owner
+                .map(|o| vm.owner.as_deref() == Some(o))
+                .unwrap_or(true)
+        })
         .map(|vm| {
             let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
             json!({
@@ -596,6 +1055,8 @@ async fn list_vms(State(state): State<AppState>) -> Result<Json<Value>, StatusCo
                 "name": vm.name,
                 "project_id": vm.project_id,
                 "state": vm.state.as_str(),
+                "owner": vm.owner,
+                "labels": vm.labels,
                 "vm": vm,
                 "remaining_cooldown_secs": cooldown,
             })
@@ -606,12 +1067,13 @@ async fn list_vms(State(state): State<AppState>) -> Result<Json<Value>, StatusCo
 
 async fn get_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.get_vm(&id).await {
-        Ok(Some(vm)) => (StatusCode::OK, Json(json!(vm))),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(vm) => (StatusCode::OK, Json(json!(vm))),
+        Err((c, b)) => (c, Json(b)),
     }
 }
 
@@ -687,6 +1149,8 @@ async fn provision_vm_record(
         vcpus: req.vcpus,
         mem_mib: req.mem_mib,
         volume_path: Some(vol_handle.path.to_string_lossy().to_string()),
+        owner: req.owner.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        labels: req.labels.clone(),
         last_active_at: now,
         last_started_at: now,
         created_at: now,
@@ -763,9 +1227,35 @@ async fn provision_vm_record(
 
 async fn create_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     headers: HeaderMap,
-    Json(req): Json<CreateVmRequest>,
+    Json(mut req): Json<CreateVmRequest>,
 ) -> impl IntoResponse {
+    if let Err(err) = check_project_access(&principal, &req.project_id, "write") {
+        return (err.0, Json(err.1));
+    }
+    if let AuthPrincipal::Scoped(ref tok) = principal {
+        if !tok.allowed_vm_ids.is_empty() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "token pinned to specific VMs cannot create new VMs" })),
+            );
+        }
+        if let Some(ref bound_owner) = tok.owner {
+            if let Some(ref req_owner) = req.owner {
+                if req_owner.trim() != bound_owner {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "token cannot create VM for another owner" })),
+                    );
+                }
+            }
+            req.owner = Some(bound_owner.clone());
+        }
+    }
+    if req.owner.is_none() {
+        req.owner = extract_owner_header(&headers);
+    }
     let idem_key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -782,9 +1272,15 @@ struct SnapshotRequest {
 
 async fn list_vm_snapshots(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.list_snapshots(&id).await {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.list_snapshots(&vm.id).await {
         Ok(items) => (StatusCode::OK, Json(json!({ "snapshots": items }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -857,9 +1353,14 @@ async fn snapshot_vm_impl(state: &AppState, id: &str, name: &str) -> Result<(Sta
 
 async fn create_vm_snapshot(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<SnapshotRequest>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     match snapshot_vm_impl(&state, &id, &req.name).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -937,6 +1438,8 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
             vcpus: src.vcpus,
             mem_mib: src.mem_mib,
             volume_path: child_vol.clone(),
+            owner: src.owner.clone(),
+            labels: src.labels.clone(),
             last_active_at: now,
             last_started_at: now,
             created_at: now,
@@ -958,9 +1461,14 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
 
 async fn fork_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     match fork_vm_impl(&state, &id, req.count).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1014,9 +1522,14 @@ async fn restore_vm_impl(state: &AppState, id: &str, snapshot_name: Option<&str>
 
 async fn restore_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<RestoreRequest>>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     let req = body.map(|b| b.0).unwrap_or_default();
     match restore_vm_impl(&state, &id, req.snapshot_name.as_deref()).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
@@ -1076,8 +1589,13 @@ async fn suspend_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Valu
 
 async fn suspend_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     match suspend_vm_impl(&state, &id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1126,8 +1644,13 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
 
 async fn resume_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     match resume_vm_impl(&state, &id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1168,9 +1691,13 @@ async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(St
 
 async fn delete_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "delete").await {
+        return (c, Json(b));
+    }
     let confirm = headers
         .get("x-confirm-delete")
         .and_then(|v| v.to_str().ok())
@@ -1459,29 +1986,63 @@ struct TasksQuery {
 
 async fn list_all_tasks(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Query(q): Query<TasksQuery>,
 ) -> impl IntoResponse {
+    if !principal.has_scope("read") {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "token missing read scope" })));
+    }
+    if let Some(ref vid) = q.vm_id {
+        if let Err((c, b)) = check_vm_access(&state, &principal, &headers, vid, "read").await {
+            return (c, Json(b));
+        }
+    }
+    let allowed_set: Option<std::collections::HashSet<String>> = if principal.is_admin() {
+        None
+    } else {
+        let vms = state.store.list_vms().await.unwrap_or_default();
+        Some(vms.into_iter().filter(|v| principal.vm_allowed(v)).map(|v| v.id).collect())
+    };
     match state
         .store
         .list_exec_tasks(q.vm_id.as_deref(), q.status.as_deref(), q.limit)
         .await
     {
-        Ok(tasks) => (StatusCode::OK, Json(json!({ "tasks": tasks }))),
+        Ok(tasks) => {
+            let filtered: Vec<_> = match allowed_set {
+                None => tasks,
+                Some(ref set) => tasks.into_iter().filter(|t| set.contains(&t.vm_id)).collect(),
+            };
+            (StatusCode::OK, Json(json!({ "tasks": filtered })))
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 
 async fn purge_vm_tasks(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.purge_exec_tasks(Some(&id)).await {
-        Ok(deleted) => (StatusCode::OK, Json(json!({ "vmId": id, "purged": deleted }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.purge_exec_tasks(Some(&vm.id)).await {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "vmId": vm.id, "purged": deleted }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
 
-async fn purge_all_tasks(State(state): State<AppState>) -> impl IntoResponse {
+async fn purge_all_tasks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
     match state.store.purge_exec_tasks(None).await {
         Ok(deleted) => (StatusCode::OK, Json(json!({ "purged": deleted }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
@@ -1490,10 +2051,16 @@ async fn purge_all_tasks(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn list_vm_tasks(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> impl IntoResponse {
-    match state.store.list_vm_exec_tasks(&id, q.limit).await {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.list_vm_exec_tasks(&vm.id, q.limit).await {
         Ok(tasks) => (StatusCode::OK, Json(json!({ "tasks": tasks }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -1512,8 +2079,19 @@ async fn get_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode, V
 
 async fn get_task(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
+    match state.store.get_exec_task(&task_id).await {
+        Ok(Some(t)) => {
+            if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &t.vm_id, "read").await {
+                return (c, Json(b));
+            }
+        }
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
     match get_task_impl(&state, &task_id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1542,8 +2120,19 @@ async fn cancel_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode
 
 async fn cancel_task(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(task_id): Path<String>,
 ) -> impl IntoResponse {
+    match state.store.get_exec_task(&task_id).await {
+        Ok(Some(t)) => {
+            if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &t.vm_id, "exec").await {
+                return (c, Json(b));
+            }
+        }
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
     match cancel_task_impl(&state, &task_id).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1620,9 +2209,14 @@ print(json.dumps({{'totalBytes':tot,'offset':off,'limit':lim,'truncated':(off+le
 
 async fn get_vm_file(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ReadFileQuery>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "read").await {
+        return (c, Json(b));
+    }
     match read_vm_file_impl(&state, &id, &q.path, q.offset, q.limit).await {
         Ok((code, body)) | Err((code, body)) => (code, Json(body)),
     }
@@ -1718,9 +2312,14 @@ print(json.dumps({{'replacements':c,'path':p}}))\""
 
 async fn put_vm_file(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<PutFileRequest>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "write").await {
+        return (c, Json(b));
+    }
     if !req.path.starts_with("/data/workspace/") || req.path.contains("..") {
         return (
             StatusCode::BAD_REQUEST,
@@ -1752,15 +2351,16 @@ struct InjectSecretRequest {
 
 async fn inject_vm_secret(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<InjectSecretRequest>,
 ) -> impl IntoResponse {
     // Phase 1: secrets go straight to guest tmpfs `/run/secrets` over vsock.
     // Never persisted to SQLite, never logged, never included in snapshots.
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
     };
     let Some(ref rt) = state.runtime else {
         return (
@@ -1779,9 +2379,14 @@ async fn inject_vm_secret(
 
 async fn exec_vm(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ExecRequest>,
 ) -> impl IntoResponse {
+    if let Err((c, b)) = check_vm_access(&state, &principal, &headers, &id, "exec").await {
+        return (c, Json(b));
+    }
     match exec_vm_with_options(
         &state,
         &id,
@@ -1799,12 +2404,13 @@ async fn exec_vm(
 
 async fn get_vm_ssh(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
     };
     let (guest_ip, pinned) = match state.runtime {
         Some(ref rt) => (
@@ -1832,8 +2438,12 @@ async fn get_vm_ssh(
 
 async fn pin_vm_ssh(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
     let vm = match state.store.get_vm(&id).await {
         Ok(Some(v)) => v,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
@@ -1861,8 +2471,12 @@ async fn get_ssh_pin(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn pin_ssh_body(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<PinSshRequest>,
 ) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
     match req.vm_id {
         Some(ref vm_id) if !vm_id.trim().is_empty() => {
             let vm = match state.store.get_vm(vm_id).await {
@@ -1885,7 +2499,13 @@ async fn pin_ssh_body(
     }
 }
 
-async fn clear_ssh_pin(State(state): State<AppState>) -> impl IntoResponse {
+async fn clear_ssh_pin(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
     if let Some(ref rt) = state.runtime {
         rt.clear_pinned_ssh_vm().await;
     }
@@ -1904,13 +2524,14 @@ struct RegisterCapabilityRequest {
 
 async fn register_vm_capability(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<RegisterCapabilityRequest>,
 ) -> impl IntoResponse {
-    let vm = match state.store.get_vm(&id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "vm not found" }))),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
     };
     let cap_token = format!("cap_{}_{}", &vm.id, &Uuid::new_v4().simple().to_string()[..12]);
     let hosts = if req.allowed_hosts.is_empty() {
@@ -1986,10 +2607,16 @@ fn default_logs_limit() -> i64 {
 
 async fn list_vm_logs(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> impl IntoResponse {
-    match state.store.list_exec_logs(&id, q.limit).await {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.list_exec_logs(&vm.id, q.limit).await {
         Ok(logs) => (StatusCode::OK, Json(json!({ "logs": logs }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -2002,13 +2629,19 @@ struct LeaseRequest {
 
 async fn upsert_lease(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
     Path((id, task_id)): Path<(String, String)>,
     Json(req): Json<LeaseRequest>,
 ) -> impl IntoResponse {
-    match state.store.upsert_activity_lease(&id, &task_id, req.ttl_seconds).await {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "write").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.upsert_activity_lease(&vm.id, &task_id, req.ttl_seconds).await {
         Ok(expires) => (
             StatusCode::OK,
-            Json(json!({ "vmId": id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })),
+            Json(json!({ "vmId": vm.id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })),
         ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
@@ -2016,17 +2649,23 @@ async fn upsert_lease(
 
 async fn events_stream(
     State(state): State<AppState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Response {
+    if !principal.is_admin() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "admin master token required for event stream" }))).into_response();
+    }
     let rx = state.events.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(val) => Some(Ok(Event::default().data(val.to_string()))),
+        Ok(val) => Some(Ok::<Event, Infallible>(Event::default().data(val.to_string()))),
         Err(_) => None,
     });
-    Sse::new(stream).keep_alive(
-        axum::response::sse::KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+    Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
 }
 
 async fn mcp_method_not_allowed() -> StatusCode {
@@ -2041,7 +2680,12 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcRequest>) -> Json<Value> {
+async fn mcp_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> Json<Value> {
     let id = req.id.unwrap_or(Value::Null);
     match req.method.as_str() {
         "initialize" => Json(json!({
@@ -2080,8 +2724,24 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                                 "name": { "type": "string", "description": "Optional unique VM name" },
                                 "vcpus": { "type": "integer", "description": "Optional vCPU count (default: 4)" },
                                 "mem_mib": { "type": "integer", "description": "Optional memory in MiB (default: 2048; use 4096 for full Rust tests)" },
-                                "setup_cmd": { "type": "string", "description": "Optional idempotent shell command run immediately after boot (fails request if exit != 0)" }
+                                "setup_cmd": { "type": "string", "description": "Optional idempotent shell command run immediately after boot (fails request if exit != 0)" },
+                                "owner": { "type": "string", "description": "Optional session/agent owner tag for multi-session isolation (defaults to X-Boxd-Owner or scoped token owner)" },
+                                "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional key/value string labels" }
                             }
+                        }
+                    },
+                    {
+                        "name": "project_counter_next",
+                        "description": "Atomically allocate the next unique counter number for a project (e.g. R-numbers to avoid multi-session collisions)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Project ID (e.g. medivhc-nexus-next)" },
+                                "name": { "type": "string", "description": "Counter name (e.g. R)" },
+                                "prefix": { "type": "string", "description": "Optional display prefix (e.g. R -> R272)" },
+                                "min_value": { "type": "integer", "description": "Optional floor to seed from current repo max" }
+                            },
+                            "required": ["project_id", "name"]
                         }
                     },
                     {
@@ -2324,25 +2984,70 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
             let tool = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let res = match tool {
+                "project_counter_next" => {
+                    let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let prefix = args.get("prefix").and_then(|v| v.as_str());
+                    let min_value = args.get("min_value").and_then(|v| v.as_i64());
+                    if project_id.is_empty() || name.is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: project_id and name" })))
+                    } else {
+                        next_project_counter_impl(&state, &principal, project_id, name, prefix, min_value).await
+                    }
+                }
                 "sandbox_acquire" => {
                     let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
                     let branch = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main").to_string();
                     let vcpus = args.get("vcpus").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
                     let mem_mib = args.get("mem_mib").and_then(|v| v.as_u64()).unwrap_or(2048) as u32;
                     let setup_cmd = args.get("setup_cmd").and_then(|v| v.as_str()).map(String::from);
-                    provision_vm_record(&state, &CreateVmRequest {
-                        project_id,
-                        name: args.get("name").and_then(|v| v.as_str()).map(String::from),
-                        branch,
-                        vcpus,
-                        mem_mib,
-                        setup_cmd,
-                    }, None).await
+                    let req_owner = args.get("owner").and_then(|v| v.as_str()).map(String::from);
+                    let labels: BTreeMap<String, String> = args
+                        .get("labels")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let mut owner_ok = check_project_access(&principal, &project_id, "write");
+                    let mut final_owner = req_owner.clone();
+                    if owner_ok.is_ok() {
+                        if let AuthPrincipal::Scoped(ref tok) = principal {
+                            if !tok.allowed_vm_ids.is_empty() {
+                                owner_ok = Err((StatusCode::FORBIDDEN, json!({ "error": "token pinned to specific VMs cannot create new VMs" })));
+                            } else if let Some(ref bound_owner) = tok.owner {
+                                if let Some(ref ro) = req_owner {
+                                    if ro.trim() != bound_owner {
+                                        owner_ok = Err((StatusCode::FORBIDDEN, json!({ "error": "token cannot create VM for another owner" })));
+                                    }
+                                }
+                                final_owner = Some(bound_owner.clone());
+                            }
+                        }
+                    }
+                    if final_owner.is_none() {
+                        final_owner = extract_owner_header(&headers);
+                    }
+                    match owner_ok {
+                        Err(e) => Err(e),
+                        Ok(()) => provision_vm_record(&state, &CreateVmRequest {
+                            project_id,
+                            name: args.get("name").and_then(|v| v.as_str()).map(String::from),
+                            branch,
+                            vcpus,
+                            mem_mib,
+                            setup_cmd,
+                            owner: final_owner,
+                            labels,
+                        }, None).await,
+                    }
                 }
                 "sandbox_fork" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                    fork_vm_impl(&state, vm_id, count).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(_) => {
+                            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            fork_vm_impl(&state, vm_id, count).await
+                        }
+                    }
                 }
                 "sandbox_exec" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2350,11 +3055,16 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     if vm_id.is_empty() || cmd.is_empty() {
                         Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and cmd" })))
                     } else {
-                        let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
-                        let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
-                        exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                        match check_vm_access(&state, &principal, &headers, vm_id, "exec").await {
+                            Err(e) => Err(e),
+                            Ok(_) => {
+                                let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                                let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
+                                exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                            }
+                        }
                     }
                 }
                 "sandbox_exec_async" => {
@@ -2363,9 +3073,14 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     if vm_id.is_empty() || cmd.is_empty() {
                         Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and cmd" })))
                     } else {
-                        let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
-                        exec_vm_with_options(&state, vm_id, cmd, is_build, true, timeout_secs, false).await
+                        match check_vm_access(&state, &principal, &headers, vm_id, "exec").await {
+                            Err(e) => Err(e),
+                            Ok(_) => {
+                                let is_build = args.get("is_build").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+                                exec_vm_with_options(&state, vm_id, cmd, is_build, true, timeout_secs, false).await
+                            }
+                        }
                     }
                 }
                 "sandbox_read_file" => {
@@ -2374,9 +3089,14 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     if vm_id.is_empty() || path.is_empty() {
                         Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and path" })))
                     } else {
-                        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
-                        read_vm_file_impl(&state, vm_id, path, offset, limit).await
+                        match check_vm_access(&state, &principal, &headers, vm_id, "read").await {
+                            Err(e) => Err(e),
+                            Ok(_) => {
+                                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
+                                read_vm_file_impl(&state, vm_id, path, offset, limit).await
+                            }
+                        }
                     }
                 }
                 "sandbox_search" => {
@@ -2385,9 +3105,14 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     if vm_id.is_empty() || pattern.is_empty() {
                         Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id and pattern" })))
                     } else {
-                        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/data/workspace");
-                        let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                        search_vm_files_impl(&state, vm_id, pattern, path, max_results).await
+                        match check_vm_access(&state, &principal, &headers, vm_id, "read").await {
+                            Err(e) => Err(e),
+                            Ok(_) => {
+                                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/data/workspace");
+                                let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                                search_vm_files_impl(&state, vm_id, pattern, path, max_results).await
+                            }
+                        }
                     }
                 }
                 "sandbox_apply_patch" => {
@@ -2398,97 +3123,184 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                     if vm_id.is_empty() || path.is_empty() || target.is_empty() {
                         Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: vm_id, path, target" })))
                     } else {
-                        patch_vm_file_impl(&state, vm_id, path, target, replacement).await
+                        match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                            Err(e) => Err(e),
+                            Ok(_) => patch_vm_file_impl(&state, vm_id, path, target, replacement).await,
+                        }
                     }
                 }
                 "sandbox_task_status" => {
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-                    get_task_impl(&state, task_id).await
+                    match state.store.get_exec_task(task_id).await {
+                        Ok(Some(t)) => match check_vm_access(&state, &principal, &headers, &t.vm_id, "read").await {
+                            Err(e) => Err(e),
+                            Ok(_) => get_task_impl(&state, task_id).await,
+                        },
+                        Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "task not found" }))),
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
                 }
                 "sandbox_task_cancel" => {
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-                    cancel_task_impl(&state, task_id).await
+                    match state.store.get_exec_task(task_id).await {
+                        Ok(Some(t)) => match check_vm_access(&state, &principal, &headers, &t.vm_id, "exec").await {
+                            Err(e) => Err(e),
+                            Ok(_) => cancel_task_impl(&state, task_id).await,
+                        },
+                        Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "task not found" }))),
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
                 }
                 "sandbox_tasks_list" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str());
                     let status = args.get("status").and_then(|v| v.as_str());
                     let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
-                    match state.store.list_exec_tasks(vm_id, status, limit).await {
-                        Ok(tasks) => Ok((StatusCode::OK, json!({ "tasks": tasks }))),
-                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    if let Some(vid) = vm_id {
+                        if let Err(e) = check_vm_access(&state, &principal, &headers, vid, "read").await {
+                            Err(e)
+                        } else {
+                            match state.store.list_exec_tasks(Some(vid), status, limit).await {
+                                Ok(tasks) => Ok((StatusCode::OK, json!({ "tasks": tasks }))),
+                                Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                            }
+                        }
+                    } else if !principal.has_scope("read") {
+                        Err((StatusCode::FORBIDDEN, json!({ "error": "token missing read scope" })))
+                    } else {
+                        let allowed_set: Option<std::collections::HashSet<String>> = if principal.is_admin() {
+                            None
+                        } else {
+                            let vms = state.store.list_vms().await.unwrap_or_default();
+                            Some(vms.into_iter().filter(|v| principal.vm_allowed(v)).map(|v| v.id).collect())
+                        };
+                        match state.store.list_exec_tasks(None, status, limit).await {
+                            Ok(tasks) => {
+                                let filtered: Vec<_> = match allowed_set {
+                                    None => tasks,
+                                    Some(ref set) => tasks.into_iter().filter(|t| set.contains(&t.vm_id)).collect(),
+                                };
+                                Ok((StatusCode::OK, json!({ "tasks": filtered })))
+                            }
+                            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                        }
                     }
                 }
                 "sandbox_task_purge" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str());
-                    match state.store.purge_exec_tasks(vm_id).await {
-                        Ok(purged) => Ok((StatusCode::OK, json!({ "purged": purged, "vmId": vm_id }))),
-                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    let auth_res = match vm_id {
+                        Some(vid) => check_vm_access(&state, &principal, &headers, vid, "write").await.map(|v| Some(v.id)),
+                        None => require_admin(&principal).map(|_| None),
+                    };
+                    match auth_res {
+                        Err(e) => Err(e),
+                        Ok(target_id) => match state.store.purge_exec_tasks(target_id.as_deref()).await {
+                            Ok(purged) => Ok((StatusCode::OK, json!({ "purged": purged, "vmId": target_id }))),
+                            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                        },
                     }
                 }
                 "sandbox_pin_ssh" => {
-                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
-                    match vm_id {
-                        Some(id_or_name) => match state.store.get_vm(id_or_name).await {
-                            Ok(Some(vm)) => {
-                                if let Some(ref rt) = state.runtime {
-                                    rt.pin_ssh_vm(&vm.id).await;
+                    if let Err(e) = require_admin(&principal) {
+                        Err(e)
+                    } else {
+                        let vm_id = args.get("vm_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+                        match vm_id {
+                            Some(id_or_name) => match state.store.get_vm(id_or_name).await {
+                                Ok(Some(vm)) => {
+                                    if let Some(ref rt) = state.runtime {
+                                        rt.pin_ssh_vm(&vm.id).await;
+                                    }
+                                    Ok((StatusCode::OK, json!({ "pinnedVmId": vm.id, "port": 2222 })))
                                 }
-                                Ok((StatusCode::OK, json!({ "pinnedVmId": vm.id, "port": 2222 })))
+                                Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
+                                Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                            },
+                            None => {
+                                if let Some(ref rt) = state.runtime {
+                                    rt.clear_pinned_ssh_vm().await;
+                                }
+                                Ok((StatusCode::OK, json!({ "pinnedVmId": Value::Null, "port": 2222 })))
                             }
-                            Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
-                            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
-                        },
-                        None => {
-                            if let Some(ref rt) = state.runtime {
-                                rt.clear_pinned_ssh_vm().await;
-                            }
-                            Ok((StatusCode::OK, json!({ "pinnedVmId": Value::Null, "port": 2222 })))
                         }
                     }
                 }
                 "sandbox_lease" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("mcp-default");
-                    let ttl_secs = args.get("ttl_seconds").and_then(|v| v.as_i64()).unwrap_or(3600);
-                    match state.store.upsert_activity_lease(vm_id, task_id, ttl_secs).await {
-                        Ok(expires) => {
-                            let _ = state.store.touch_vm_active(vm_id).await;
-                            Ok((StatusCode::OK, json!({ "vmId": vm_id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })))
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(vm) => {
+                            let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("mcp-default");
+                            let ttl_secs = args.get("ttl_seconds").and_then(|v| v.as_i64()).unwrap_or(3600);
+                            match state.store.upsert_activity_lease(&vm.id, task_id, ttl_secs).await {
+                                Ok(expires) => {
+                                    let _ = state.store.touch_vm_active(&vm.id).await;
+                                    Ok((StatusCode::OK, json!({ "vmId": vm.id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })))
+                                }
+                                Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                            }
                         }
-                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
                     }
                 }
                 "sandbox_snapshot" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("snap");
-                    snapshot_vm_impl(&state, vm_id, name).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(_) => {
+                            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("snap");
+                            snapshot_vm_impl(&state, vm_id, name).await
+                        }
+                    }
                 }
                 "sandbox_rollback" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let snap_name = args.get("snapshot_name").and_then(|v| v.as_str());
-                    restore_vm_impl(&state, vm_id, snap_name).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(_) => {
+                            let snap_name = args.get("snapshot_name").and_then(|v| v.as_str());
+                            restore_vm_impl(&state, vm_id, snap_name).await
+                        }
+                    }
                 }
                 "sandbox_suspend" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    suspend_vm_impl(&state, vm_id).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(_) => suspend_vm_impl(&state, vm_id).await,
+                    }
                 }
                 "sandbox_resume" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    resume_vm_impl(&state, vm_id).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "write").await {
+                        Err(e) => Err(e),
+                        Ok(_) => resume_vm_impl(&state, vm_id).await,
+                    }
                 }
                 "sandbox_delete" => {
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    let confirm = args.get("confirm").and_then(|v| v.as_str()).unwrap_or("");
-                    delete_vm_impl(&state, vm_id, confirm).await
+                    match check_vm_access(&state, &principal, &headers, vm_id, "delete").await {
+                        Err(e) => Err(e),
+                        Ok(_) => {
+                            let confirm = args.get("confirm").and_then(|v| v.as_str()).unwrap_or("");
+                            delete_vm_impl(&state, vm_id, confirm).await
+                        }
+                    }
                 }
                 "project_warmup" => {
                     let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
-                    warmup_project_impl(&state, project_id).await
+                    match check_project_access(&principal, project_id, "write") {
+                        Err(e) => Err(e),
+                        Ok(()) => warmup_project_impl(&state, project_id).await,
+                    }
                 }
                 "project_fast_check" | "project_fast_test" => {
                     let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
                     let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
-                    match state.store.get_project_toml(project_id).await {
+                    if let Err(e) = check_project_access(&principal, project_id, "exec") {
+                        Err(e)
+                    } else if let Err(e) = check_vm_access(&state, &principal, &headers, vm_id, "exec").await {
+                        Err(e)
+                    } else {
+                        match state.store.get_project_toml(project_id).await {
                         Ok(Some(t)) => match ProjectSpec::from_toml_str(&t) {
                             Ok(spec) => {
                                 let maybe_cmd = if tool == "project_fast_check" {
@@ -2515,6 +3327,7 @@ async fn mcp_handler(State(state): State<AppState>, Json(req): Json<JsonRpcReque
                         },
                         Ok(None) => Err((StatusCode::NOT_FOUND, json!({ "error": "project not found" }))),
                         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                    }
                     }
                 }
                 other => {
@@ -2943,6 +3756,139 @@ mod tests {
             &auth,
             &format!(r#"{{"capability_token":"{cap_tok}","target_host":"api.github.com"}}"#),
         ).await;
+        assert_eq!(code, 401);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_session_ownership_scoped_tokens_and_counters() {
+        let (base, dir) = spawn_test_server().await;
+        let admin = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        // 1. Create two VMs with distinct owners via header & body
+        let hdr_a = [
+            ("Authorization", "Bearer test-secret"),
+            ("Content-Type", "application/json"),
+            ("X-Boxd-Owner", "sess-a"),
+        ];
+        let (code, out_a) = raw_http(&base, "POST", "/v1/vms", &hdr_a, r#"{"project_id":"demo","name":"vm-a","labels":{"task":"r271"}}"#).await;
+        assert_eq!(code, 202);
+        let vm_a = serde_json::from_str::<Value>(&out_a).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        let (code, out_b) = raw_http(&base, "POST", "/v1/vms", &admin, r#"{"project_id":"demo","name":"vm-b","owner":"sess-b"}"#).await;
+        assert_eq!(code, 202);
+        let vm_b = serde_json::from_str::<Value>(&out_b).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        // 2. Owner filter works
+        let (code, list_a) = raw_http(&base, "GET", "/v1/vms?owner=sess-a", &admin, "").await;
+        assert_eq!(code, 200);
+        let arr_a = serde_json::from_str::<Value>(&list_a).unwrap()["vms"].as_array().unwrap().clone();
+        assert_eq!(arr_a.len(), 1);
+        assert_eq!(arr_a[0]["vmId"], vm_a);
+        assert_eq!(arr_a[0]["owner"], "sess-a");
+        assert_eq!(arr_a[0]["labels"]["task"], "r271");
+
+        // 3. Guardrail blocks cross-owner delete with 409; explicit override allows it (only missing confirm -> 409/200)
+        let cross = [
+            ("Authorization", "Bearer test-secret"),
+            ("X-Boxd-Owner", "sess-b"),
+            ("X-Confirm-Delete", vm_a.as_str()),
+        ];
+        let (code, err_body) = raw_http(&base, "DELETE", &format!("/v1/vms/{vm_a}"), &cross, "").await;
+        assert_eq!(code, 409);
+        assert!(err_body.contains("owned by another session"));
+
+        let cross_override = [
+            ("Authorization", "Bearer test-secret"),
+            ("X-Boxd-Owner", "sess-b"),
+            ("X-Override-Owner", "1"),
+        ];
+        let (code, _) = raw_http(&base, "GET", &format!("/v1/vms/{vm_a}"), &cross_override, "").await;
+        assert_eq!(code, 200);
+
+        // 4. Scoped token bxd_... creation & isolation
+        let (code, tok_out) = raw_http(
+            &base,
+            "POST",
+            "/v1/tokens",
+            &admin,
+            r#"{"label":"sess-a-tok","owner":"sess-a","project_id":"demo","ttl_secs":3600}"#,
+        ).await;
+        assert_eq!(code, 201);
+        let tok_v: Value = serde_json::from_str(&tok_out).unwrap();
+        let tok_id = tok_v["id"].as_str().unwrap().to_string();
+        let raw_tok = tok_v["token"].as_str().unwrap().to_string();
+        assert!(raw_tok.starts_with("bxd_"));
+
+        // Listing tokens never leaks plaintext or hash
+        let (code, list_toks) = raw_http(&base, "GET", "/v1/tokens", &admin, "").await;
+        assert_eq!(code, 200);
+        assert!(!list_toks.contains(&raw_tok));
+        assert!(!list_toks.contains("token_hash"));
+
+        let bearer_a = format!("Bearer {raw_tok}");
+        let scoped_a = [
+            ("Authorization", bearer_a.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        // Sees only sess-a VM
+        let (code, slist) = raw_http(&base, "GET", "/v1/vms", &scoped_a, "").await;
+        assert_eq!(code, 200);
+        let sarr = serde_json::from_str::<Value>(&slist).unwrap()["vms"].as_array().unwrap().clone();
+        assert_eq!(sarr.len(), 1);
+        assert_eq!(sarr[0]["vmId"], vm_a);
+
+        // Cannot access sess-b VM even with X-Override-Owner: 1
+        let scoped_override = [
+            ("Authorization", bearer_a.as_str()),
+            ("X-Override-Owner", "1"),
+            ("X-Confirm-Delete", vm_b.as_str()),
+        ];
+        let (code, _) = raw_http(&base, "GET", &format!("/v1/vms/{vm_b}"), &scoped_override, "").await;
+        assert_eq!(code, 403);
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/vms/{vm_b}"), &scoped_override, "").await;
+        assert_eq!(code, 403);
+        // Cannot mint tokens or pin global SSH
+        let (code, _) = raw_http(&base, "POST", "/v1/tokens", &scoped_a, r#"{"label":"evil"}"#).await;
+        assert_eq!(code, 403);
+        let (code, _) = raw_http(&base, "POST", "/v1/ssh/pin", &scoped_a, r#"{"vm_id":null}"#).await;
+        assert_eq!(code, 403);
+        // Cannot allocate counter for another project
+        let (code, _) = raw_http(&base, "POST", "/v1/projects/other/counters/R/next", &scoped_a, "{}").await;
+        assert_eq!(code, 403);
+
+        // 5. Atomic counters: concurrent 12-way allocation yields 12 unique consecutive values
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let b = base.clone();
+            let auth_h = bearer_a.clone();
+            handles.push(tokio::spawn(async move {
+                let hdrs = [("Authorization", auth_h.as_str()), ("Content-Type", "application/json")];
+                let (c, out) = raw_http(&b, "POST", "/v1/projects/demo/counters/R/next", &hdrs, r#"{"prefix":"R","min_value":272}"#).await;
+                assert_eq!(c, 200);
+                let v: Value = serde_json::from_str(&out).unwrap();
+                assert!(v["formatted"].as_str().unwrap().starts_with('R'));
+                v["value"].as_i64().unwrap()
+            }));
+        }
+        let mut vals = Vec::new();
+        for h in handles {
+            vals.push(h.await.unwrap());
+        }
+        vals.sort();
+        assert_eq!(vals, (272..284).collect::<Vec<i64>>());
+
+        // 6. MCP project_counter_next works with scoped token
+        let mcp_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_counter_next","arguments":{"project_id":"demo","name":"R","prefix":"R"}}}"#;
+        let (code, mcp_out) = raw_http(&base, "POST", "/mcp", &scoped_a, mcp_req).await;
+        assert_eq!(code, 200);
+        assert!(mcp_out.contains("R284"));
+
+        // 7. Revoke token -> immediate 401
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/tokens/{tok_id}"), &admin, "").await;
+        assert_eq!(code, 200);
+        let (code, _) = raw_http(&base, "GET", "/v1/vms", &scoped_a, "").await;
         assert_eq!(code, 401);
 
         let _ = std::fs::remove_dir_all(&dir);

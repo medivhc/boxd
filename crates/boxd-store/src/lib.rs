@@ -66,6 +66,27 @@ pub struct SnapshotRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTokenRecord {
+    pub id: String,
+    pub label: String,
+    pub owner: Option<String>,
+    pub project_id: Option<String>,
+    pub allowed_vm_ids: Vec<String>,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCounterRecord {
+    pub project_id: String,
+    pub name: String,
+    pub value: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationRecord {
     pub id: String,
     pub idempotency_key: Option<String>,
@@ -123,6 +144,8 @@ impl BoxdStore {
                 vcpus INTEGER NOT NULL,
                 mem_mib INTEGER NOT NULL,
                 volume_path TEXT,
+                owner TEXT,
+                labels_json TEXT NOT NULL DEFAULT '{}',
                 last_active_at TEXT NOT NULL,
                 last_started_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -181,16 +204,38 @@ impl BoxdStore {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_exec_tasks_vm ON exec_tasks(vm_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                owner TEXT,
+                project_id TEXT,
+                allowed_vm_ids_json TEXT NOT NULL DEFAULT '[]',
+                scopes_json TEXT NOT NULL DEFAULT '["*"]',
+                expires_at TEXT,
+                revoked_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+            CREATE TABLE IF NOT EXISTS project_counters (
+                project_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, name)
+            );
             "#,
         )
         .execute(&self.pool)
         .await?;
-        // Safe idempotent column additions for existing databases upgraded from v2.0 (N1).
+        // Safe idempotent column additions for existing databases upgraded from v2.0-v2.3.
         for col_sql in [
             "ALTER TABLE exec_tasks ADD COLUMN stdout_total_bytes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stderr_total_bytes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stdout_truncated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stderr_truncated INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE vms ADD COLUMN owner TEXT",
+            "ALTER TABLE vms ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
         ] {
             let _ = sqlx::query(col_sql).execute(&self.pool).await;
         }
@@ -248,12 +293,13 @@ impl BoxdStore {
     }
 
     pub async fn insert_vm(&self, vm: &VmRecord) -> Result<(), StoreError> {
+        let labels_json = serde_json::to_string(&vm.labels).unwrap_or_else(|_| "{}".to_string());
         let res = sqlx::query(
             r#"
             INSERT INTO vms (
                 id, name, project_id, branch, state, fork_of,
-                vcpus, mem_mib, volume_path, last_active_at, last_started_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                vcpus, mem_mib, volume_path, owner, labels_json, last_active_at, last_started_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             "#,
         )
         .bind(&vm.id)
@@ -265,6 +311,8 @@ impl BoxdStore {
         .bind(i64::from(vm.vcpus))
         .bind(i64::from(vm.mem_mib))
         .bind(&vm.volume_path)
+        .bind(&vm.owner)
+        .bind(&labels_json)
         .bind(vm.last_active_at.to_rfc3339())
         .bind(vm.last_started_at.to_rfc3339())
         .bind(vm.created_at.to_rfc3339())
@@ -769,6 +817,196 @@ impl BoxdStore {
             })
             .collect())
     }
+
+    // --- Scoped API Tokens (v2.4) ---
+
+    pub async fn insert_api_token(&self, tok: &ApiTokenRecord, token_hash: &str) -> Result<()> {
+        let allowed_json = serde_json::to_string(&tok.allowed_vm_ids).unwrap_or_else(|_| "[]".into());
+        let scopes_json = serde_json::to_string(&tok.scopes).unwrap_or_else(|_| "[\"*\"]".into());
+        sqlx::query(
+            r#"
+            INSERT INTO api_tokens (
+                id, label, token_hash, owner, project_id, allowed_vm_ids_json, scopes_json,
+                expires_at, revoked_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+        )
+        .bind(&tok.id)
+        .bind(&tok.label)
+        .bind(token_hash)
+        .bind(&tok.owner)
+        .bind(&tok.project_id)
+        .bind(&allowed_json)
+        .bind(&scopes_json)
+        .bind(tok.expires_at.map(|d| d.to_rfc3339()))
+        .bind(tok.revoked_at.map(|d| d.to_rfc3339()))
+        .bind(tok.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn find_active_api_token_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM api_tokens WHERE token_hash = ?1 AND revoked_at IS NULL LIMIT 1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let tok = row_to_api_token(r);
+        if let Some(exp) = tok.expires_at {
+            if exp <= Utc::now() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(tok))
+    }
+
+    pub async fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>> {
+        let rows = sqlx::query("SELECT * FROM api_tokens ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(row_to_api_token).collect())
+    }
+
+    pub async fn revoke_api_token(&self, id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // --- Atomic Project Counters (v2.4) ---
+
+    pub async fn list_project_counters(&self, project_id: &str) -> Result<Vec<ProjectCounterRecord>> {
+        let rows = sqlx::query(
+            "SELECT project_id, name, value, updated_at FROM project_counters WHERE project_id = ?1 ORDER BY name",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ProjectCounterRecord {
+                project_id: r.get("project_id"),
+                name: r.get("name"),
+                value: r.get("value"),
+                updated_at: parse_ts(r.get("updated_at")),
+            })
+            .collect())
+    }
+
+    pub async fn get_project_counter(&self, project_id: &str, name: &str) -> Result<Option<ProjectCounterRecord>> {
+        let row = sqlx::query(
+            "SELECT project_id, name, value, updated_at FROM project_counters WHERE project_id = ?1 AND name = ?2",
+        )
+        .bind(project_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| ProjectCounterRecord {
+            project_id: r.get("project_id"),
+            name: r.get("name"),
+            value: r.get("value"),
+            updated_at: parse_ts(r.get("updated_at")),
+        }))
+    }
+
+    /// Atomically allocates the next counter value (at least `min_value` if specified).
+    pub async fn next_project_counter(
+        &self,
+        project_id: &str,
+        name: &str,
+        min_value: Option<i64>,
+    ) -> Result<ProjectCounterRecord> {
+        let now = Utc::now().to_rfc3339();
+        let seed = min_value.unwrap_or(1).max(1);
+        let row = sqlx::query(
+            r#"
+            INSERT INTO project_counters (project_id, name, value, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(project_id, name) DO UPDATE SET
+                value = MAX(project_counters.value + 1, excluded.value),
+                updated_at = excluded.updated_at
+            RETURNING project_id, name, value, updated_at
+            "#,
+        )
+        .bind(project_id)
+        .bind(name)
+        .bind(seed)
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ProjectCounterRecord {
+            project_id: row.get("project_id"),
+            name: row.get("name"),
+            value: row.get("value"),
+            updated_at: parse_ts(row.get("updated_at")),
+        })
+    }
+
+    /// Sets or raises a project counter floor. Refuses lowering unless `force == true`.
+    pub async fn set_project_counter(
+        &self,
+        project_id: &str,
+        name: &str,
+        value: i64,
+        force: bool,
+    ) -> Result<ProjectCounterRecord, StoreError> {
+        if let Some(existing) = self.get_project_counter(project_id, name).await? {
+            if value < existing.value && !force {
+                return Err(StoreError::OperationConflict);
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            r#"
+            INSERT INTO project_counters (project_id, name, value, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(project_id, name) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            RETURNING project_id, name, value, updated_at
+            "#,
+        )
+        .bind(project_id)
+        .bind(name)
+        .bind(value)
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Other(e.into()))?;
+        Ok(ProjectCounterRecord {
+            project_id: row.get("project_id"),
+            name: row.get("name"),
+            value: row.get("value"),
+            updated_at: parse_ts(row.get("updated_at")),
+        })
+    }
+}
+
+fn row_to_api_token(r: sqlx::sqlite::SqliteRow) -> ApiTokenRecord {
+    let allowed_raw: String = r.get("allowed_vm_ids_json");
+    let scopes_raw: String = r.get("scopes_json");
+    ApiTokenRecord {
+        id: r.get("id"),
+        label: r.get("label"),
+        owner: r.get("owner"),
+        project_id: r.get("project_id"),
+        allowed_vm_ids: serde_json::from_str(&allowed_raw).unwrap_or_default(),
+        scopes: serde_json::from_str(&scopes_raw).unwrap_or_else(|_| vec!["*".into()]),
+        expires_at: r.get::<Option<String>, _>("expires_at").map(parse_ts),
+        revoked_at: r.get::<Option<String>, _>("revoked_at").map(parse_ts),
+        created_at: parse_ts(r.get("created_at")),
+    }
 }
 
 fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
@@ -814,6 +1052,7 @@ fn parse_ts(raw: String) -> DateTime<Utc> {
 }
 
 fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
+    let labels_raw: String = r.try_get("labels_json").unwrap_or_else(|_| "{}".into());
     VmRecord {
         id: r.get("id"),
         name: r.get("name"),
@@ -824,6 +1063,8 @@ fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
         vcpus: r.get::<i64, _>("vcpus") as u32,
         mem_mib: r.get::<i64, _>("mem_mib") as u32,
         volume_path: r.get("volume_path"),
+        owner: r.try_get("owner").ok().flatten(),
+        labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
         last_active_at: parse_ts(r.get("last_active_at")),
         last_started_at: parse_ts(r.get("last_started_at")),
         created_at: parse_ts(r.get("created_at")),
@@ -863,5 +1104,43 @@ mod tests {
             store.find_idempotent_operation("k-1", "h-different").await,
             Err(StoreError::IdempotencyConflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn api_tokens_and_atomic_project_counters() {
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+
+        // Tokens: active lookup, revocation
+        let tok = ApiTokenRecord {
+            id: "tok-1".into(),
+            label: "sess-a".into(),
+            owner: Some("sess-a".into()),
+            project_id: Some("medivhc-nexus-next".into()),
+            allowed_vm_ids: vec![],
+            scopes: vec!["*".into()],
+            expires_at: None,
+            revoked_at: None,
+            created_at: Utc::now(),
+        };
+        store.insert_api_token(&tok, "hash-abc").await.unwrap();
+        assert!(store.find_active_api_token_by_hash("hash-abc").await.unwrap().is_some());
+        assert!(store.revoke_api_token("tok-1").await.unwrap());
+        assert!(store.find_active_api_token_by_hash("hash-abc").await.unwrap().is_none());
+
+        // Atomic counters: seed floor, increment, prevent accidental lowering
+        let c1 = store.next_project_counter("demo", "R", Some(272)).await.unwrap();
+        assert_eq!(c1.value, 272);
+        let c2 = store.next_project_counter("demo", "R", None).await.unwrap();
+        assert_eq!(c2.value, 273);
+        let c3 = store.next_project_counter("demo", "R", Some(270)).await.unwrap();
+        assert_eq!(c3.value, 274);
+        assert!(matches!(
+            store.set_project_counter("demo", "R", 200, false).await,
+            Err(StoreError::OperationConflict)
+        ));
+        let c4 = store.set_project_counter("demo", "R", 300, false).await.unwrap();
+        assert_eq!(c4.value, 300);
+        let c5 = store.set_project_counter("demo", "R", 10, true).await.unwrap();
+        assert_eq!(c5.value, 10);
     }
 }

@@ -73,6 +73,10 @@ pub struct VmRecord {
     pub owner: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub token_id: Option<String>,
     pub last_active_at: DateTime<Utc>,
     pub last_started_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,

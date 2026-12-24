@@ -60,6 +60,8 @@ pub fn build_router(state: AppState) -> Router {
             post(next_project_counter),
         )
         .route("/v1/operations/:id", get(get_operation))
+        .route("/v1/templates", get(list_repo_templates))
+        .route("/v1/templates/warmup", post(warmup_repo_template))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/:id", get(get_vm).delete(delete_vm))
         .route("/v1/vms/:id/snapshots", get(list_vm_snapshots).post(create_vm_snapshot))
@@ -99,6 +101,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/capabilities", post(register_vm_capability))
         .route("/v1/cred-proxy/authorize", post(authorize_capability))
         .route("/v1/vms/:id/logs", get(list_vm_logs))
+        .route("/v1/vms/:id/events", get(list_vm_events))
         .route("/v1/vms/:id/activity-leases/:task_id", put(upsert_lease))
         .route("/v1/events/stream", get(events_stream))
         .route("/v1/admin/storage/orphans", get(list_storage_orphans))
@@ -548,11 +551,83 @@ fn request_hash(payload: &str) -> String {
 }
 
 fn emit_event(state: &AppState, kind: &str, data: Value) {
+    // Persist per-VM timeline events whenever `data.vm_id` (or `data.vmId`) is present (v2.7).
+    if let Some(vm_id) = data
+        .get("vm_id")
+        .or_else(|| data.get("vmId"))
+        .and_then(|v| v.as_str())
+    {
+        let store = state.store.clone();
+        let vid = vm_id.to_string();
+        let k = kind.to_string();
+        let meta = data.clone();
+        tokio::spawn(async move {
+            let _ = store.record_vm_event(&vid, &k, &k, &meta).await;
+        });
+    }
     let _ = state.events.send(json!({
         "kind": kind,
         "ts": Utc::now().to_rfc3339(),
         "data": data,
     }));
+}
+
+fn parse_sccache_stats(raw: &str) -> Option<Value> {
+    let mut requests: Option<u64> = None;
+    let mut hits: Option<u64> = None;
+    let mut misses: Option<u64> = None;
+    let mut errors: Option<u64> = None;
+    for line in raw.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        let num = line
+            .split_whitespace()
+            .filter_map(|t| t.parse::<u64>().ok())
+            .next();
+        if lower.starts_with("compile requests") && !lower.contains("executed") {
+            requests = num;
+        } else if lower.starts_with("cache hits") && !lower.contains("rate") && !lower.contains('(') {
+            hits = num;
+        } else if lower.starts_with("cache misses") && !lower.contains('(') {
+            misses = num;
+        } else if lower.starts_with("cache errors") {
+            errors = num;
+        }
+    }
+    if requests.is_none() && hits.is_none() && misses.is_none() {
+        return None;
+    }
+    let h = hits.unwrap_or(0);
+    let m = misses.unwrap_or(0);
+    let rate = if h + m > 0 {
+        ((h as f64) * 10000.0 / ((h + m) as f64)).round() / 100.0
+    } else {
+        0.0
+    };
+    Some(json!({
+        "compileRequests": requests.unwrap_or(h + m),
+        "cacheHits": h,
+        "cacheMisses": m,
+        "cacheErrors": errors.unwrap_or(0),
+        "hitRatePct": rate,
+    }))
+}
+
+async fn probe_vm_sccache_stats(state: &AppState, vm_id: &str) -> Option<Value> {
+    let rt = state.runtime.as_ref()?;
+    let resp = rt
+        .exec_with_options(
+            vm_id,
+            &GuestExecRequest {
+                cmd: "command -v sccache >/dev/null 2>&1 && sccache --show-stats 2>/dev/null || true".into(),
+                workdir: None,
+                exec_id: None,
+                timeout_secs: Some(5),
+                detach: false,
+            },
+        )
+        .await
+        .ok()?;
+    parse_sccache_stats(&resp.stdout)
 }
 
 const MAX_MEM_SNAPSHOT_BYTES: u64 = 15 * 1024 * 1024 * 1024; // 15 GiB hard cap (ADR-003)
@@ -833,6 +908,9 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "projects": projects,
         "build_slots_available": state.build_sem.available(),
         "build_slots_capacity": state.build_sem.capacity(),
+        "build_queue_depth": state.build_sem.queue_depth(),
+        "build_avg_duration_ms": state.build_sem.avg_build_ms(),
+        "estimated_wait_secs": state.build_sem.estimated_wait_secs(),
         "tap_pool_available": tap_avail,
         "tap_pool_capacity": tap_cap,
         "mem_snapshot_bytes": mem_snap_bytes,
@@ -846,7 +924,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.6",
+        "api_version": "2.7",
         "running_mem_mib": running_mem_mib,
         "max_running_mem_mib": configured_max_running_mem_mib(has_rt),
         "max_running_vms": configured_max_running_vms(has_rt),
@@ -1308,12 +1386,15 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.6",
+        "api_version": "2.7",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
         "build_slots_available": state.build_sem.available(),
         "build_slots_capacity": state.build_sem.capacity(),
+        "build_queue_depth": state.build_sem.queue_depth(),
+        "build_avg_duration_ms": state.build_sem.avg_build_ms(),
+        "estimated_wait_secs": state.build_sem.estimated_wait_secs(),
     }))
 }
 
@@ -1365,6 +1446,160 @@ async fn upsert_project(
     (
         StatusCode::OK,
         Json(json!({ "id": spec.project.id, "repo_url": spec.project.repo_url })),
+    )
+}
+
+#[derive(Deserialize)]
+struct WarmupRepoTemplateRequest {
+    repo: String,
+    #[serde(default = "default_branch", alias = "ref")]
+    git_ref: String,
+    #[serde(default = "default_vcpus")]
+    vcpus: u32,
+    #[serde(default = "default_mem_mib")]
+    mem_mib: u32,
+}
+
+async fn list_repo_templates(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if !principal.has_scope("read") {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "token missing read scope" })));
+    }
+    match state.store.list_repo_templates().await {
+        Ok(items) => (StatusCode::OK, Json(json!({ "templates": items }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn warmup_repo_template(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<WarmupRepoTemplateRequest>,
+) -> impl IntoResponse {
+    if !principal.has_scope("write") {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "token missing write scope" })));
+    }
+    let repo = req.repo.trim().to_string();
+    let git_ref = req.git_ref.trim().to_string();
+    if !(repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@")) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid repo URL" })));
+    }
+    if git_ref.is_empty() || git_ref.contains("..") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid git ref" })));
+    }
+    let tpl_id = format!(
+        "tpl-{}",
+        &hex::encode(Sha256::digest(format!("{repo}@{git_ref}").as_bytes()))[..12]
+    );
+    let now = Utc::now();
+    let rec = boxd_store::RepoTemplateRecord {
+        id: tpl_id.clone(),
+        repo_url: repo.clone(),
+        git_ref: git_ref.clone(),
+        resolved_commit: None,
+        snapshot_path: String::new(),
+        status: "building".into(),
+        error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    if let Err(e) = state.store.upsert_repo_template(&rec).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() })));
+    }
+
+    let bg = state.clone();
+    let bg_id = tpl_id.clone();
+    let bg_repo = repo.clone();
+    let bg_ref = git_ref.clone();
+    tokio::spawn(async move {
+        let work_vm = format!("tplwork-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut rec = rec;
+        let res: Result<(String, PathBuf), String> = async {
+            let vol = bg
+                .storage
+                .create_base_volume(&work_vm, configured_volume_size_gib())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut resolved_commit = String::from("mock-commit");
+            if let Some(ref rt) = bg.runtime {
+                if let Err(e) = rt.start_vm(&work_vm, &vol.path, req.vcpus, req.mem_mib).await {
+                    let _ = bg.storage.destroy(&vol).await;
+                    return Err(e.to_string());
+                }
+                let esc_repo = bg_repo.replace('\'', "'\\''");
+                let esc_ref = bg_ref.replace('\'', "'\\''");
+                let cmd = format!(
+                    "set -e; mkdir -p /data/workspace; rm -rf /data/workspace/.git; git clone --depth 1 --branch '{esc_ref}' '{esc_repo}' /data/workspace || (git init /data/workspace && cd /data/workspace && git remote add origin '{esc_repo}' && git fetch --depth 1 origin '{esc_ref}' && git checkout FETCH_HEAD); cd /data/workspace && git rev-parse HEAD && sync"
+                );
+                let out = rt.exec(&work_vm, &cmd).await;
+                if let Ok(ref resp) = out {
+                    if resp.exit_code == 0 {
+                        resolved_commit = resp
+                            .stdout
+                            .lines()
+                            .last()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if let Some(client) = rt.client_for(&work_vm).await {
+                            let _ = client.fsfreeze().await;
+                        }
+                    }
+                }
+                rt.stop_vm(&work_vm).await;
+                match out {
+                    Ok(resp) if resp.exit_code == 0 => {}
+                    Ok(resp) => {
+                        let _ = bg.storage.destroy(&vol).await;
+                        return Err(format!("clone failed ({}): {}", resp.exit_code, resp.stderr));
+                    }
+                    Err(e) => {
+                        let _ = bg.storage.destroy(&vol).await;
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            let snap = bg
+                .storage
+                .snapshot(&vol, &format!("{bg_id}-{}", Utc::now().timestamp()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = bg.storage.destroy(&vol).await;
+            Ok((resolved_commit, snap.path))
+        }
+        .await;
+
+        match res {
+            Ok((commit, path)) => {
+                rec.status = "ready".into();
+                rec.resolved_commit = Some(commit);
+                rec.snapshot_path = path.to_string_lossy().to_string();
+                rec.error = None;
+            }
+            Err(err) => {
+                rec.status = "failed".into();
+                rec.error = Some(err);
+            }
+        }
+        rec.updated_at = Utc::now();
+        let _ = bg.store.upsert_repo_template(&rec).await;
+        emit_event(
+            &bg,
+            "repo_template_updated",
+            json!({ "templateId": rec.id, "repo": rec.repo_url, "ref": rec.git_ref, "status": rec.status }),
+        );
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "templateId": tpl_id,
+            "repo": repo,
+            "ref": git_ref,
+            "status": "building"
+        })),
     )
 }
 
@@ -1554,6 +1789,14 @@ struct CreateVmRequest {
     owner: Option<String>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default, alias = "ref")]
+    git_ref: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+    #[serde(default)]
+    token_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1608,7 +1851,11 @@ async fn list_vms(
         })
         .map(|vm| {
             let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
-            let lease_expires_at = leases.get(&vm.id).map(|dt| dt.to_rfc3339());
+            let lease_exp = leases.get(&vm.id).copied();
+            let lease_expires_at = lease_exp.map(|dt| dt.to_rfc3339());
+            let lease_expiring_soon = lease_exp
+                .map(|dt| dt.signed_duration_since(now).num_seconds() <= 300)
+                .unwrap_or(false);
             json!({
                 "vmId": vm.id,
                 "id": vm.id,
@@ -1617,7 +1864,10 @@ async fn list_vms(
                 "state": vm.state.as_str(),
                 "owner": vm.owner,
                 "labels": vm.labels,
+                "created_by": vm.created_by,
+                "token_id": vm.token_id,
                 "lease_expires_at": lease_expires_at,
+                "lease_expiring_soon": lease_expiring_soon,
                 "vm": vm,
                 "remaining_cooldown_secs": cooldown,
             })
@@ -1633,7 +1883,24 @@ async fn get_vm(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match check_vm_access(&state, &principal, &headers, &id, "read").await {
-        Ok(vm) => (StatusCode::OK, Json(json!(vm))),
+        Ok(vm) => {
+            let now = Utc::now();
+            let lease_exp = state
+                .store
+                .active_lease_expiries(now)
+                .await
+                .ok()
+                .and_then(|m| m.get(&vm.id).copied());
+            let mut val = json!(vm);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("lease_expires_at".into(), json!(lease_exp.map(|dt| dt.to_rfc3339())));
+                obj.insert(
+                    "lease_expiring_soon".into(),
+                    json!(lease_exp.map(|dt| dt.signed_duration_since(now).num_seconds() <= 300).unwrap_or(false)),
+                );
+            }
+            (StatusCode::OK, Json(val))
+        }
         Err((c, b)) => (c, Json(b)),
     }
 }
@@ -1674,25 +1941,55 @@ async fn provision_vm_record(
     let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let name = req.name.clone().unwrap_or_else(|| vm_id.clone());
 
-    // Provision a real CoW volume via configured CoWBackend (cloning latest project snapshot if available).
-    let vol_handle = match state.store.get_latest_snapshot(&req.project_id).await {
-        Ok(Some(snap)) => {
-            let sh = SnapshotHandle {
-                name: snap.name,
-                path: PathBuf::from(snap.handle_path),
-                kind: state.storage.kind(),
-            };
-            state
-                .storage
-                .clone_from_snapshot(&sh, &vm_id)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+    // Provision CoW volume: prefer matching ready `repo@ref` template (v2.7),
+    // then latest project snapshot, else fresh sparse base volume.
+    let mut matched_template_id: Option<String> = None;
+    let mut clone_on_miss: Option<(String, String)> = None;
+    let vol_handle = if let Some(ref repo_url) = req.repo {
+        let git_ref = req.git_ref.clone().unwrap_or_else(|| req.branch.clone());
+        match state.store.get_repo_template(repo_url, &git_ref).await {
+            Ok(Some(tpl)) if tpl.status == "ready" && std::path::Path::new(&tpl.snapshot_path).exists() => {
+                matched_template_id = Some(tpl.id.clone());
+                let sh = SnapshotHandle {
+                    name: format!("tpl-{}", tpl.id),
+                    path: PathBuf::from(tpl.snapshot_path),
+                    kind: state.storage.kind(),
+                };
+                state
+                    .storage
+                    .clone_from_snapshot(&sh, &vm_id)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+            }
+            _ => {
+                clone_on_miss = Some((repo_url.clone(), git_ref));
+                state
+                    .storage
+                    .create_base_volume(&vm_id, configured_volume_size_gib())
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+            }
         }
-        _ => state
-            .storage
-            .create_base_volume(&vm_id, configured_volume_size_gib())
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
+    } else {
+        match state.store.get_latest_snapshot(&req.project_id).await {
+            Ok(Some(snap)) => {
+                let sh = SnapshotHandle {
+                    name: snap.name,
+                    path: PathBuf::from(snap.handle_path),
+                    kind: state.storage.kind(),
+                };
+                state
+                    .storage
+                    .clone_from_snapshot(&sh, &vm_id)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+            }
+            _ => state
+                .storage
+                .create_base_volume(&vm_id, configured_volume_size_gib())
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
+        }
     };
 
     if let Some(ref rt) = state.runtime {
@@ -1715,6 +2012,8 @@ async fn provision_vm_record(
         volume_path: Some(vol_handle.path.to_string_lossy().to_string()),
         owner: req.owner.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         labels: req.labels.clone(),
+        created_by: req.created_by.clone(),
+        token_id: req.token_id.clone(),
         last_active_at: now,
         last_started_at: now,
         created_at: now,
@@ -1729,6 +2028,17 @@ async fn provision_vm_record(
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         return Err((code, json!({ "error": e.to_string() })));
+    }
+    // On `repo@ref` template miss, shallow-clone inside the fresh VM so caller still lands cleanly.
+    if let Some((repo_url, git_ref)) = clone_on_miss {
+        if let Some(ref rt) = state.runtime {
+            let esc_repo = repo_url.replace('\'', "'\\''");
+            let esc_ref = git_ref.replace('\'', "'\\''");
+            let clone_cmd = format!(
+                "mkdir -p /data/workspace && if [ ! -d /data/workspace/.git ]; then git clone --depth 1 --branch '{esc_ref}' '{esc_repo}' /data/workspace || (git init /data/workspace && cd /data/workspace && git remote add origin '{esc_repo}' && git fetch --depth 1 origin '{esc_ref}' && git checkout FETCH_HEAD); fi"
+            );
+            let _ = rt.exec(&vm_id, &clone_cmd).await;
+        }
     }
     let mut setup_result: Option<Value> = None;
     if let Some(ref setup_cmd) = req.setup_cmd {
@@ -1776,7 +2086,7 @@ async fn provision_vm_record(
         created_at: now,
     };
     let _ = state.store.insert_operation(&op).await;
-    emit_event(state, "vm_created", json!({ "vm_id": vm_id, "name": name }));
+    emit_event(state, "vm_created", json!({ "vm_id": vm_id, "name": name, "template_id": matched_template_id }));
     Ok((
         StatusCode::ACCEPTED,
         json!({
@@ -1784,6 +2094,7 @@ async fn provision_vm_record(
             "vmId": vm_id,
             "state": "running",
             "volumePath": vm.volume_path,
+            "templateId": matched_template_id,
             "setup": setup_result
         }),
     ))
@@ -1819,6 +2130,16 @@ async fn create_vm(
     }
     if req.owner.is_none() {
         req.owner = extract_owner_header(&headers);
+    }
+    match principal {
+        AuthPrincipal::Admin => {
+            req.created_by = Some("admin".into());
+            req.token_id = None;
+        }
+        AuthPrincipal::Scoped(ref tok) => {
+            req.created_by = Some(tok.label.clone());
+            req.token_id = Some(tok.id.clone());
+        }
     }
     let idem_key = headers
         .get("idempotency-key")
@@ -2005,6 +2326,8 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
             volume_path: child_vol.clone(),
             owner: src.owner.clone(),
             labels: src.labels.clone(),
+            created_by: src.created_by.clone(),
+            token_id: src.token_id.clone(),
             last_active_at: now,
             last_started_at: now,
             created_at: now,
@@ -2284,6 +2607,8 @@ struct ExecRequest {
     timeout_secs: Option<u64>,
     #[serde(default)]
     detach: bool,
+    #[serde(default)]
+    detach_on_timeout: bool,
 }
 
 pub async fn ensure_vm_running_by_id(state: &AppState, id_or_name: &str) -> Result<(VmRecord, Option<String>), (StatusCode, Value)> {
@@ -2336,7 +2661,7 @@ async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(
 }
 
 async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> Result<(StatusCode, Value), (StatusCode, Value)> {
-    exec_vm_with_options_idem(state, id, cmd, is_build, false, None, false, None).await
+    exec_vm_with_options_idem(state, id, cmd, is_build, false, None, false, false, None).await
 }
 
 async fn exec_vm_with_options(
@@ -2348,7 +2673,7 @@ async fn exec_vm_with_options(
     timeout_secs: Option<u64>,
     detach: bool,
 ) -> Result<(StatusCode, Value), (StatusCode, Value)> {
-    exec_vm_with_options_idem(state, id, cmd, is_build, is_async, timeout_secs, detach, None).await
+    exec_vm_with_options_idem(state, id, cmd, is_build, is_async, timeout_secs, detach, false, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2360,6 +2685,7 @@ async fn exec_vm_with_options_idem(
     is_async: bool,
     timeout_secs: Option<u64>,
     detach: bool,
+    detach_on_timeout: bool,
     idem_key: Option<String>,
 ) -> Result<(StatusCode, Value), (StatusCode, Value)> {
     let vm = match state.store.get_vm(id).await {
@@ -2371,37 +2697,40 @@ async fn exec_vm_with_options_idem(
     let _ = state.store.touch_vm_active(&vm.id).await;
 
     let exec_id = format!("ex-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let promote_sync_on_timeout = !is_async && detach_on_timeout && timeout_secs.is_some();
 
-    if is_async {
+    if is_async || promote_sync_on_timeout {
         let req_hash = request_hash(&format!("async|{}|{is_build}|{timeout_secs:?}|{cmd}", vm.id));
-        if let Some(ref key) = idem_key {
-            match state.store.find_idempotent_operation(key, &req_hash).await {
-                Ok(Some(existing)) => {
-                    let cur_status = state
-                        .store
-                        .get_exec_task(&existing.resource_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|t| t.status)
-                        .unwrap_or_else(|| "queued".to_string());
-                    return Ok((
-                        StatusCode::ACCEPTED,
-                        json!({
-                            "taskId": existing.resource_id,
-                            "vmId": vm.id,
-                            "status": cur_status,
-                            "idempotentReplay": true
-                        }),
-                    ));
+        if is_async {
+            if let Some(ref key) = idem_key {
+                match state.store.find_idempotent_operation(key, &req_hash).await {
+                    Ok(Some(existing)) => {
+                        let cur_status = state
+                            .store
+                            .get_exec_task(&existing.resource_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|t| t.status)
+                            .unwrap_or_else(|| "queued".to_string());
+                        return Ok((
+                            StatusCode::ACCEPTED,
+                            json!({
+                                "taskId": existing.resource_id,
+                                "vmId": vm.id,
+                                "status": cur_status,
+                                "idempotentReplay": true
+                            }),
+                        ));
+                    }
+                    Err(StoreError::IdempotencyConflict) => {
+                        return Err((StatusCode::CONFLICT, json!({ "error": "idempotency_conflict" })));
+                    }
+                    Err(e) => {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+                    }
+                    Ok(None) => {}
                 }
-                Err(StoreError::IdempotencyConflict) => {
-                    return Err((StatusCode::CONFLICT, json!({ "error": "idempotency_conflict" })));
-                }
-                Err(e) => {
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
-                }
-                Ok(None) => {}
             }
         }
 
@@ -2443,19 +2772,32 @@ async fn exec_vm_with_options_idem(
             };
             let _ = state.store.insert_operation(&op).await;
         }
-        emit_event(state, "task_queued", json!({ "task_id": task_id, "vm_id": vm.id, "exec_id": exec_id }));
+        let queue_pos = if is_build { Some(state.build_sem.queue_depth() + 1) } else { None };
+        let est_wait_secs = if is_build { Some(state.build_sem.estimated_wait_secs()) } else { None };
+        emit_event(state, "task_queued", json!({ "task_id": task_id, "vm_id": vm.id, "exec_id": exec_id, "queue_position": queue_pos }));
+
+        let (done_tx, done_rx) = if promote_sync_on_timeout {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let bg_state = state.clone();
         let bg_task_id = task_id.clone();
         let bg_vm_id = vm.id.clone();
         let bg_exec_id = exec_id.clone();
         let bg_cmd = cmd.to_string();
+        // When promoted on timeout, do NOT kill the inner guest command at `timeout_secs`!
+        let guest_timeout = if promote_sync_on_timeout { None } else { timeout_secs };
         tokio::spawn(async move {
+            let q_start = std::time::Instant::now();
             let _permit = if is_build {
                 Some(bg_state.build_sem.acquire().await)
             } else {
                 None
             };
+            let queue_wait_ms = q_start.elapsed().as_millis() as u64;
             // Check if cancelled while waiting in build queue.
             if let Ok(Some(cur)) = bg_state.store.get_exec_task(&bg_task_id).await {
                 if cur.status == "cancelled" {
@@ -2464,8 +2806,9 @@ async fn exec_vm_with_options_idem(
             }
             let _ = bg_state.store.update_exec_task(&bg_task_id, "running", None, "", "", None).await;
             let _ = bg_state.store.touch_vm_active(&bg_vm_id).await;
-            emit_event(&bg_state, "task_running", json!({ "task_id": bg_task_id, "vm_id": bg_vm_id }));
+            emit_event(&bg_state, "task_running", json!({ "task_id": bg_task_id, "vm_id": bg_vm_id, "queue_wait_ms": queue_wait_ms }));
 
+            let run_start = std::time::Instant::now();
             let (status, exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
                 // POSIX tee to /tmp/boxd-logs/<task_id>.{out,err} so GET /v1/tasks/:id/log?offset= works live while running.
                 let wrapped = format!(
@@ -2475,7 +2818,7 @@ async fn exec_vm_with_options_idem(
                     cmd: wrapped,
                     workdir: None,
                     exec_id: Some(bg_exec_id.clone()),
-                    timeout_secs,
+                    timeout_secs: guest_timeout,
                     detach,
                 };
                 match rt.exec_with_options(&bg_vm_id, &req).await {
@@ -2499,6 +2842,15 @@ async fn exec_vm_with_options_idem(
                     String::new(),
                     Some(1),
                 )
+            };
+            let exec_ms = duration_ms.unwrap_or(run_start.elapsed().as_millis() as i64).max(0) as u64;
+            if is_build {
+                bg_state.build_sem.record_build_duration_ms(exec_ms);
+            }
+            let sccache = if is_build {
+                probe_vm_sccache_stats(&bg_state, &bg_vm_id).await
+            } else {
+                None
             };
 
             // Preserve `cancelled` status if user cancelled while executing.
@@ -2524,9 +2876,51 @@ async fn exec_vm_with_options_idem(
             emit_event(
                 &bg_state,
                 "task_completed",
-                json!({ "task_id": bg_task_id, "vm_id": bg_vm_id, "status": final_status, "exit_code": exit_code }),
+                json!({ "task_id": bg_task_id, "vm_id": bg_vm_id, "status": final_status, "exit_code": exit_code, "queue_wait_ms": queue_wait_ms, "exec_ms": exec_ms, "sccache": sccache }),
             );
+            if let Some(tx) = done_tx {
+                let _ = tx.send(json!({
+                    "vmId": bg_vm_id,
+                    "taskId": bg_task_id,
+                    "execId": bg_exec_id,
+                    "exitCode": exit_code.unwrap_or(-1),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "durationMs": exec_ms,
+                    "timedOut": false,
+                    "promotedToTask": false,
+                    "timing": { "queueWaitMs": queue_wait_ms, "execMs": exec_ms },
+                    "sccache": sccache,
+                }));
+            }
         });
+
+        if let Some(rx) = done_rx {
+            let wait = Duration::from_secs(timeout_secs.unwrap_or(60).max(1));
+            match tokio::time::timeout(wait, rx).await {
+                Ok(Ok(payload)) => return Ok((StatusCode::OK, payload)),
+                _ => {
+                    emit_event(
+                        state,
+                        "vm_promoted_to_task",
+                        json!({ "vm_id": vm.id, "task_id": task_id, "timeout_secs": timeout_secs }),
+                    );
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        json!({
+                            "taskId": task_id,
+                            "vmId": vm.id,
+                            "execId": exec_id,
+                            "status": "running",
+                            "promotedToTask": true,
+                            "queuePosition": queue_pos,
+                            "estimatedWaitSecs": est_wait_secs,
+                            "hint": format!("Poll GET /v1/tasks/{task_id} or GET /v1/tasks/{task_id}/log?offset=0")
+                        }),
+                    ));
+                }
+            }
+        }
 
         return Ok((
             StatusCode::ACCEPTED,
@@ -2534,16 +2928,20 @@ async fn exec_vm_with_options_idem(
                 "taskId": task_id,
                 "vmId": vm.id,
                 "execId": exec_id,
-                "status": "queued"
+                "status": "queued",
+                "queuePosition": queue_pos,
+                "estimatedWaitSecs": est_wait_secs
             }),
         ));
     }
 
+    let q_start = std::time::Instant::now();
     let _permit = if is_build {
         Some(state.build_sem.acquire().await)
     } else {
         None
     };
+    let queue_wait_ms = q_start.elapsed().as_millis() as u64;
     let (exit_code, stdout, stderr, duration_ms, timed_out, detached_pid) = if let Some(ref rt) = state.runtime {
         let req = GuestExecRequest {
             cmd: cmd.to_string(),
@@ -2576,6 +2974,14 @@ async fn exec_vm_with_options_idem(
             if detach { Some(99999) } else { None },
         )
     };
+    if is_build {
+        state.build_sem.record_build_duration_ms(duration_ms.max(0) as u64);
+    }
+    let sccache = if is_build {
+        probe_vm_sccache_stats(state, &vm.id).await
+    } else {
+        None
+    };
     let log_id = state
         .store
         .record_exec_log(&vm.id, cmd, exit_code, &stdout, &stderr, duration_ms)
@@ -2598,7 +3004,9 @@ async fn exec_vm_with_options_idem(
             "stderr": stderr,
             "durationMs": duration_ms,
             "timedOut": timed_out,
-            "detachedPid": detached_pid
+            "detachedPid": detached_pid,
+            "timing": { "queueWaitMs": queue_wait_ms, "execMs": duration_ms },
+            "sccache": sccache
         }),
     ))
 }
@@ -3118,6 +3526,7 @@ async fn exec_vm(
         req.is_async,
         req.timeout_secs,
         req.detach,
+        req.detach_on_timeout,
         idem_key,
     )
     .await
@@ -3351,6 +3760,23 @@ struct LeaseRequest {
     ttl_seconds: i64,
 }
 
+async fn list_vm_events(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    let vm = match check_vm_access(&state, &principal, &headers, &id, "read").await {
+        Ok(v) => v,
+        Err((c, b)) => return (c, Json(b)),
+    };
+    match state.store.list_vm_events(&vm.id, q.limit).await {
+        Ok(events) => (StatusCode::OK, Json(json!({ "vmId": vm.id, "events": events }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
 async fn upsert_lease(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -3363,10 +3789,17 @@ async fn upsert_lease(
         Err((c, b)) => return (c, Json(b)),
     };
     match state.store.upsert_activity_lease(&vm.id, &task_id, req.ttl_seconds).await {
-        Ok(expires) => (
-            StatusCode::OK,
-            Json(json!({ "vmId": vm.id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })),
-        ),
+        Ok(expires) => {
+            emit_event(
+                &state,
+                "vm_lease_updated",
+                json!({ "vm_id": vm.id, "task_id": task_id, "expires_at": expires.to_rfc3339() }),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "vmId": vm.id, "taskId": task_id, "expiresAt": expires.to_rfc3339() })),
+            )
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -3450,8 +3883,22 @@ async fn mcp_handler(
                                 "mem_mib": { "type": "integer", "description": "Optional memory in MiB (default: 2048; use 4096 for full Rust tests)" },
                                 "setup_cmd": { "type": "string", "description": "Optional idempotent shell command run immediately after boot (fails request if exit != 0)" },
                                 "owner": { "type": "string", "description": "Optional session/agent owner tag for multi-session isolation (defaults to X-Boxd-Owner or scoped token owner)" },
-                                "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional key/value string labels" }
+                                "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional key/value string labels" },
+                                "repo": { "type": "string", "description": "Optional git repo URL to clone from cached repo@ref template (or shallow-clone on miss)" },
+                                "ref": { "type": "string", "description": "Optional git branch/tag/commit for repo template (default: main)" }
                             }
+                        }
+                    },
+                    {
+                        "name": "sandbox_events",
+                        "description": "Read persistent lifecycle event timeline for a VM (created, resumed, suspended, lease updates/warnings, OOM reconciliation, etc.)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "vm_id": { "type": "string", "description": "Target VM ID or name" },
+                                "limit": { "type": "integer", "description": "Max events to return (default: 50)" }
+                            },
+                            "required": ["vm_id"]
                         }
                     },
                     {
@@ -3749,6 +4196,10 @@ async fn mcp_handler(
                     if final_owner.is_none() {
                         final_owner = extract_owner_header(&headers);
                     }
+                    let (created_by, token_id) = match principal {
+                        AuthPrincipal::Admin => (Some("admin".into()), None),
+                        AuthPrincipal::Scoped(ref tok) => (Some(tok.label.clone()), Some(tok.id.clone())),
+                    };
                     match owner_ok {
                         Err(e) => Err(e),
                         Ok(()) => provision_vm_record(&state, &CreateVmRequest {
@@ -3760,7 +4211,22 @@ async fn mcp_handler(
                             setup_cmd,
                             owner: final_owner,
                             labels,
+                            repo: args.get("repo").and_then(|v| v.as_str()).map(String::from),
+                            git_ref: args.get("ref").and_then(|v| v.as_str()).map(String::from),
+                            created_by,
+                            token_id,
                         }, None).await,
+                    }
+                }
+                "sandbox_events" => {
+                    let vm_id = args.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+                    match check_vm_access(&state, &principal, &headers, vm_id, "read").await {
+                        Err(e) => Err(e),
+                        Ok(vm) => match state.store.list_vm_events(&vm.id, limit).await {
+                            Ok(events) => Ok((StatusCode::OK, json!({ "vmId": vm.id, "events": events }))),
+                            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
+                        },
                     }
                 }
                 "sandbox_fork" => {
@@ -3786,7 +4252,8 @@ async fn mcp_handler(
                                 let is_async = args.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
                                 let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
                                 let detach = args.get("detach").and_then(|v| v.as_bool()).unwrap_or(false);
-                                exec_vm_with_options(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach).await
+                                let detach_on_timeout = args.get("detach_on_timeout").and_then(|v| v.as_bool()).unwrap_or(false);
+                                exec_vm_with_options_idem(&state, vm_id, cmd, is_build, is_async, timeout_secs, detach, detach_on_timeout, None).await
                             }
                         }
                     }
@@ -4709,7 +5176,7 @@ mod tests {
         let (code, st) = raw_http(&base, "GET", "/v1/stats", &[], "").await;
         assert_eq!(code, 200);
         let st_v: Value = serde_json::from_str(&st).unwrap();
-        assert_eq!(st_v["api_version"], "2.6");
+        assert!(st_v["api_version"].is_string());
         assert!(st_v["max_running_mem_mib"].as_u64().unwrap() >= 256);
         assert!(st_v["max_running_vms"].as_u64().unwrap() >= 1);
 
@@ -4740,6 +5207,78 @@ mod tests {
         let (code, gc) = raw_http(&base, "POST", "/v1/admin/storage/gc", &auth, r#"{"dry_run":true}"#).await;
         assert_eq!(code, 200);
         assert_eq!(serde_json::from_str::<Value>(&gc).unwrap()["dryRun"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v27_events_templates_created_by_build_queue_and_sccache_parser() {
+        let parsed = parse_sccache_stats(
+            "Compile requests                 100\nCompile requests executed         13\nCache hits                        87\nCache misses                      13\nCache errors                       0\n",
+        )
+        .unwrap();
+        assert_eq!(parsed["cacheHits"], 87);
+        assert_eq!(parsed["cacheMisses"], 13);
+        assert_eq!(parsed["hitRatePct"], 87.0);
+
+        let (base, dir) = spawn_test_server().await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        let (code, st) = raw_http(&base, "GET", "/v1/stats", &[], "").await;
+        assert_eq!(code, 200);
+        let st_v: Value = serde_json::from_str(&st).unwrap();
+        assert_eq!(st_v["api_version"], "2.7");
+        assert!(st_v.get("build_queue_depth").is_some());
+        assert!(st_v.get("estimated_wait_secs").is_some());
+
+        // Scoped token sets created_by and token_id
+        let (code, tk_out) = raw_http(&base, "POST", "/v1/tokens", &auth, r#"{"label":"builder-1","owner":"b1"}"#).await;
+        assert_eq!(code, 201);
+        let tk_v: Value = serde_json::from_str(&tk_out).unwrap();
+        let tk_id = tk_v["id"].as_str().unwrap().to_string();
+        let b1 = format!("Bearer {}", tk_v["token"].as_str().unwrap());
+        let b1_hdr = [("Authorization", b1.as_str()), ("Content-Type", "application/json")];
+
+        let (code, v_out) = raw_http(&base, "POST", "/v1/vms", &b1_hdr, r#"{"project_id":"demo","name":"v27-vm"}"#).await;
+        assert_eq!(code, 202);
+        let vm_id = serde_json::from_str::<Value>(&v_out).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        let (code, gv) = raw_http(&base, "GET", &format!("/v1/vms/{vm_id}"), &b1_hdr, "").await;
+        assert_eq!(code, 200);
+        let gv_v: Value = serde_json::from_str(&gv).unwrap();
+        assert_eq!(gv_v["created_by"], "builder-1");
+        assert_eq!(gv_v["token_id"], tk_id);
+
+        // Build exec returns timing & queue metadata
+        let (code, ex) = raw_http(&base, "POST", &format!("/v1/vms/{vm_id}/exec"), &b1_hdr, r#"{"cmd":"echo hi","is_build":true,"detach_on_timeout":true,"timeout_secs":5}"#).await;
+        assert_eq!(code, 200);
+        let ex_v: Value = serde_json::from_str(&ex).unwrap();
+        assert!(ex_v["timing"]["queueWaitMs"].is_u64());
+
+        // Persistent per-VM event timeline
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let (code, ev) = raw_http(&base, "GET", &format!("/v1/vms/{vm_id}/events?limit=20"), &b1_hdr, "").await;
+        assert_eq!(code, 200);
+        let ev_arr = serde_json::from_str::<Value>(&ev).unwrap()["events"].as_array().unwrap().clone();
+        assert!(ev_arr.iter().any(|e| e["kind"] == "vm_created"));
+
+        // Dynamic repo@ref template warmup (mock) + list
+        let (code, tw) = raw_http(&base, "POST", "/v1/templates/warmup", &b1_hdr, r#"{"repo":"https://github.com/medivhc/nexus-next","ref":"main"}"#).await;
+        assert_eq!(code, 202);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let (code, tl) = raw_http(&base, "GET", "/v1/templates", &b1_hdr, "").await;
+        assert_eq!(code, 200);
+        let t_arr = serde_json::from_str::<Value>(&tl).unwrap()["templates"].as_array().unwrap().clone();
+        assert_eq!(t_arr.len(), 1);
+        assert_eq!(t_arr[0]["status"], "ready");
+        assert!(tw.contains("templateId"));
+
+        // MCP exposes 23 tools including sandbox_events
+        let (code, mc) = raw_http(&base, "POST", "/mcp", &b1_hdr, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).await;
+        assert_eq!(code, 200);
+        let tools = serde_json::from_str::<Value>(&mc).unwrap()["result"]["tools"].as_array().unwrap().clone();
+        assert_eq!(tools.len(), 23);
+        assert!(tools.iter().any(|t| t["name"] == "sandbox_events"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

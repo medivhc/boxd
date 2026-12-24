@@ -7,8 +7,8 @@
 
 | 方法 | 路径 | 说明 | 关键返回字段 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.6"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
-| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.6"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `running_mem_mib`, `max_running_mem_mib`, `max_running_vms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.7"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_{available,capacity}`, `build_queue_depth`, `build_avg_duration_ms`, `estimated_wait_secs` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.7"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `running_mem_mib`, `max_running_mem_mib`, `max_running_vms`, `projects`, `build_slots_{available,capacity}`, `build_queue_depth`, `build_avg_duration_ms`, `estimated_wait_secs`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
 | `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
 
 ## 2. 受保护 REST 端点（主令牌 `BOXD_API_TOKEN` 或受限子令牌 `bxd_...`）
@@ -35,13 +35,15 @@
 | `POST` | `/v1/projects/:id/counters/:name/next` | 可选 `{ "prefix": "R", "min_value": 272 }` | `200` | 原子递增并返回 `{ "projectId", "name", "value", "formatted": "R272", "updatedAt" }`（杜绝多会话 `R` 编号撞号） |
 | `PUT` | `/v1/projects/:id/counters/:name` | `{ "value": 300, "force": false }` | `200` | 设置/抬高计数器下限（回退需主令牌 + `force: true`，否则 `409`） |
 | `GET` | `/v1/operations/:id` | - | `200` | 返回 `OperationRecord`（`status`: `accepted` / `running` / `succeeded` / `failed`, `result_json`） |
+| `GET` | `/v1/templates` | - | `200` | 列出动态 `repo@ref` 预热模板（`id`, `repo_url`, `git_ref`, `resolved_commit`, `status`） |
+| `POST` | `/v1/templates/warmup` | `{ "repo": "https://...", "ref": "main", "vcpus?": 4, "mem_mib?": 2048 }` | `202` | 异步构建 `repo@ref` CoW 模板快照，后续 `POST /v1/vms` 传相同 `repo`/`ref` 秒级克隆 |
 
 ### 2.2 沙箱生命周期
 
 | 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `GET` | `/v1/vms` | 查询参数 `owner?`, `label?`（`k=v` 或 `k`） | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "owner", "labels", "lease_expires_at", "vm": VmRecord, "remaining_cooldown_secs" }] }`（子令牌强制仅返回授权范围内 VM） |
-| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`, `X-Boxd-Owner`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?", "owner?", "labels?" }` | `202` / `503` | 内存准入控制（超 `max_running_mem_mib` / `max_running_vms` 时先自动休眠无租约的最久空闲 VM，仍不足返回 `503 insufficient_host_memory`） |
+| `GET` | `/v1/vms` | 查询参数 `owner?`, `label?`（`k=v` 或 `k`） | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "owner", "labels", "created_by", "token_id", "lease_expires_at", "lease_expiring_soon", "vm": VmRecord, "remaining_cooldown_secs" }] }`（子令牌强制仅返回授权范围内 VM） |
+| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`, `X-Boxd-Owner`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?", "owner?", "labels?", "repo?", "ref?" }` | `202` / `503` | 优先克隆匹配的 `repo@ref` 模板（未命中回退新建卷 + shallow clone）；内存准入控制超水位先自动休眠无租约空闲 VM，否则返回 `503 insufficient_host_memory` |
 | `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
 | `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
 | `GET` | `/v1/vms/:id/snapshots` | - | `200` | `{ "snapshots": [SnapshotRecord] }` |
@@ -57,7 +59,7 @@
 
 | 方法 | 路径 | 请求体 / 查询参数 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `POST` | `/v1/vms/:id/exec` | 可选头 `Idempotency-Key`（异步去重）；体 `{ "cmd": "...", "is_build": false, "async": false, "timeout_secs": null, "detach": false }` | `200` / `202` / `504` | 自动唤醒 `paused` 或 `stopped` VM 并刷新活跃度；`async=true` 返回 `202` + `taskId`（同键重放返回同一任务，异参返回 `409`）；`timeout_secs` 超时杀进程组返回 `504`；`detach=true` 脱离 stdio 立即返回 `detachedPid` |
+| `POST` | `/v1/vms/:id/exec` | 可选头 `Idempotency-Key`（异步去重）；体 `{ "cmd": "...", "is_build": false, "async": false, "timeout_secs": null, "detach": false, "detach_on_timeout": false }` | `200` / `202` / `504` | 自动唤醒 `paused`/`stopped` VM；`detach_on_timeout: true` 时同步超 `timeout_secs` 不杀进程并自动转为后台 `taskId` 返回 `202`（`promotedToTask: true`）；`is_build: true` 返回 `timing`、`queuePosition`、`estimatedWaitSecs` 与最佳努力 `sccache` 命中率统计 |
 | `GET` | `/v1/tasks` | 查询参数 `vm_id`, `status`, `limit` | `200` | `{ "tasks": [ExecTaskRecord] }`（含 `stdout_total_bytes`、`stdout_truncated`、`stderr_total_bytes`、`stderr_truncated`） |
 | `DELETE` | `/v1/tasks` | - | `200` | 清理所有已结束（非 `queued`/`running`）任务记录 |
 | `GET` | `/v1/vms/:id/tasks` | 查询参数 `limit` | `200` | `{ "tasks": [ExecTaskRecord] }`（每 VM 自动最多留存 200 条） |
@@ -80,6 +82,7 @@
 | `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name" }` | `200` | 流式按序拼接至 `/var/lib/boxd/uploads/<id>/<dest_name>`，计算返回 `bytes`、`sha256`、`stagedPath` 并删除分片目录 |
 | `GET` | `/v1/vms/:id/netcheck` | - | `200` | 一键诊断 L2 DNS、中科大 crates、`rustfs:9000`、GitHub、`CARGO_HOME`、swap 与 `/data` 剩余空间 |
 | `GET` | `/v1/vms/:id/logs` | 查询参数 `limit`（默认 `50`） | `200` | `{ "logs": [ExecLogRecord] }`（每 VM SQLite 最多保留 200 条） |
+| `GET` | `/v1/vms/:id/events` | 查询参数 `limit`（默认 `50`，上限 `500`） | `200` | 按 VM 持久化事件时间线（创建/启动/休眠/恢复/准入驱逐/租约更新与到期预警/启动对账/转后台任务） |
 | `PUT` | `/v1/vms/:id/activity-leases/:task_id` | `{ "ttl_seconds": 3600 }` | `200` | 写入/续期保活租约，防止空闲回收器与内存准入器驱逐（到期时间在 `GET /v1/vms` 的 `lease_expires_at` 透出） |
 | `GET` | `/v1/admin/storage/orphans` | 仅主令牌 | `200` | 扫描 `volumes/vms/*.img` 与 `mem-snapshots/*` 中无 DB 归属的孤儿文件 |
 | `POST` | `/v1/admin/storage/gc` | 仅主令牌；体 `{ "dry_run": true }` | `200` | 清理孤儿卷与孤儿内存快照（默认 `dry_run: true`） |
@@ -101,7 +104,7 @@
 
 状态码：`400` 非 `https://` 或非法 host；`401` 无效或已吊销令牌；`403` 域名或路径不在白名单；`502` 上游 curl 失败。
 
-## 4. MCP JSON-RPC 工具参考（22 个，全量含 `inputSchema`）
+## 4. MCP JSON-RPC 工具参考（23 个，全量含 `inputSchema`）
 
 端点：`POST /mcp`（无状态 Streamable HTTP；`GET /mcp` 返回 `405`）。支持方法：`initialize`、`tools/list`（返回完整 JSON Schema `inputSchema`）、`tools/call`。  
 > **错误处理约定**：遵循 JSON-RPC 2.0，错误返回 HTTP `200` 且包含顶层 `"error": { "code", "message" }`（无 `"result"`），客户端请**优先判断 `error` 字段**。
@@ -110,7 +113,8 @@
 | :--- | :--- | :--- | :--- |
 | `project_warmup` | `project_id` | - | 触发项目异步 Warmup 流水线并更新 `last_fingerprint` |
 | `project_counter_next` | `project_id`, `name` | `prefix`, `min_value` | 原子分配项目递增编号（如 `R272`），防多会话撞号 |
-| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd`, `owner`, `labels` | 创建或克隆预热快照获得隔离 L2（支持 `setup_cmd` 与会话归属标签） |
+| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd`, `owner`, `labels`, `repo`, `ref` | 创建或克隆预热快照/`repo@ref` 模板获得隔离 L2 |
+| `sandbox_events` | `vm_id` | `limit` | 查询 VM 持久化生命周期事件时间线 |
 | `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork |
 | `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
 | `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长任务 |

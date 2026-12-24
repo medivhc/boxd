@@ -152,7 +152,9 @@ export BOXD_API_TOKEN="<由用户提供>"
   - **自动 `4 GiB` Swap**：当内存 `<= 4.5 GiB` 且 `/data` 可用 `>= 10 GiB` 时自动创建并启用 `/data/.boxd-swapfile`，避免 `rustc` 链接阶段 OOM `signal 9`。
   - **当前默认 `/data` 稀疏盘**：`24 GiB`（`BOXD_VOLUME_SIZE_GIB=24`）。
 - **根文件系统 `/` 是只读的**：所有代码与构建产物请放在 `/data/workspace` 下。
-- **可用 MCP 工具（22/22 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步，`sandbox_exec_async` 为长任务首选；新增 `project_counter_next`（原子分配 `R` 编号防撞号），以及 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`、`sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **可用 MCP 工具（23/23 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步（支持 `detach_on_timeout: true` 超时不杀转后台 `taskId`），`sandbox_exec_async` 为长任务首选；新增 `sandbox_events`（持久化事件时间线）、`project_counter_next`（原子分配 `R` 编号防撞号），以及 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`、`sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **v2.7 预装 UI 自动化与调试工具**：`dev-full-v1.ext4` 已升级 **`Node v22.20.0`** 并预置 **`playwright-core` + `chrome-headless-shell`**（`/opt/playwright` & `/opt/pw-browsers`，已导出 `NODE_PATH`、`PLAYWRIGHT_BROWSERS_PATH`、`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`），以及 **`tcpdump`、`iproute2`（`ip`/`ss`）、`strace`**、`/etc/gitconfig` 与默认 `SCCACHE_S3_KEY_PREFIX`。
+- **独立 `boxd` CLI（`crates/boxd-cli`）**：可直接使用 `boxd connect`（自愈隧道守卫）、`boxd ssh <vm>`（用户名路由）、`boxd exec <vm> <cmd> --detach-on-timeout --timeout 30`、`boxd logs <task_id> --follow`、`boxd events <vm>`、`boxd netcheck <vm>`、`boxd template ls|warmup <repo> [ref]`、`boxd token create|ls|revoke` 与 `boxd counter next <project> <name>`。
 - **v2.2 可靠性保证**：`exec` 自动刷新活跃度并对 `paused`/`stopped` VM 透明唤醒；内存快照恢复自动校准 UTC 时钟（`clockSynced: true`）；磁盘快照自动执行 `sync` + `fsfreeze`（`synced: true`，回滚不丢文件）；SQLite 已开启 WAL 模式；**注意**：MCP 错误以标准 JSON-RPC `{ "error": { "code", "message" } }` 返回（HTTP `200`），客户端务必先检查 `resp.get("error")` 再读取 `resp.get("result")`。
 - **`sccache 0.21.0` 共享缓存说明**：本项目已验证使用 **`SCCACHE_S3_KEY_PREFIX=medivhc-nexus-next/`** 可命中 `rustfs:9000/boxd-sccache` 中预热的 87+ 对象；普通沙箱为 `SCCACHE_S3_RW_MODE=READ_ONLY`（防投毒，禁止写入）。
 

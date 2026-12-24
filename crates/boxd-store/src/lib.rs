@@ -8,6 +8,7 @@ use thiserror::Error;
 const MAX_EXEC_LOG_BYTES: usize = 64 * 1024;
 const MAX_EXEC_LOGS_PER_VM: i64 = 200;
 const MAX_EXEC_TASKS_PER_VM: i64 = 200;
+const MAX_VM_EVENTS_PER_VM: i64 = 500;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -79,6 +80,29 @@ pub struct ApiTokenRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmEventRecord {
+    pub id: i64,
+    pub vm_id: String,
+    pub kind: String,
+    pub message: String,
+    pub metadata: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoTemplateRecord {
+    pub id: String,
+    pub repo_url: String,
+    pub git_ref: String,
+    pub resolved_commit: Option<String>,
+    pub snapshot_path: String,
+    pub status: String, // building | ready | failed
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectCounterRecord {
     pub project_id: String,
     pub name: String,
@@ -146,6 +170,8 @@ impl BoxdStore {
                 volume_path TEXT,
                 owner TEXT,
                 labels_json TEXT NOT NULL DEFAULT '{}',
+                created_by TEXT,
+                token_id TEXT,
                 last_active_at TEXT NOT NULL,
                 last_started_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -224,11 +250,32 @@ impl BoxdStore {
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (project_id, name)
             );
+            CREATE TABLE IF NOT EXISTS vm_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vm_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vm_events_vm ON vm_events(vm_id, id DESC);
+            CREATE TABLE IF NOT EXISTS repo_templates (
+                id TEXT PRIMARY KEY,
+                repo_url TEXT NOT NULL,
+                git_ref TEXT NOT NULL,
+                resolved_commit TEXT,
+                snapshot_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(repo_url, git_ref)
+            );
             "#,
         )
         .execute(&self.pool)
         .await?;
-        // Safe idempotent column additions for existing databases upgraded from v2.0-v2.3.
+        // Safe idempotent column additions for existing databases upgraded from v2.0-v2.6.
         for col_sql in [
             "ALTER TABLE exec_tasks ADD COLUMN stdout_total_bytes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stderr_total_bytes INTEGER NOT NULL DEFAULT 0",
@@ -236,6 +283,8 @@ impl BoxdStore {
             "ALTER TABLE exec_tasks ADD COLUMN stderr_truncated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE vms ADD COLUMN owner TEXT",
             "ALTER TABLE vms ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE vms ADD COLUMN created_by TEXT",
+            "ALTER TABLE vms ADD COLUMN token_id TEXT",
         ] {
             let _ = sqlx::query(col_sql).execute(&self.pool).await;
         }
@@ -298,8 +347,9 @@ impl BoxdStore {
             r#"
             INSERT INTO vms (
                 id, name, project_id, branch, state, fork_of,
-                vcpus, mem_mib, volume_path, owner, labels_json, last_active_at, last_started_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                vcpus, mem_mib, volume_path, owner, labels_json, created_by, token_id,
+                last_active_at, last_started_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             "#,
         )
         .bind(&vm.id)
@@ -313,6 +363,8 @@ impl BoxdStore {
         .bind(&vm.volume_path)
         .bind(&vm.owner)
         .bind(&labels_json)
+        .bind(&vm.created_by)
+        .bind(&vm.token_id)
         .bind(vm.last_active_at.to_rfc3339())
         .bind(vm.last_started_at.to_rfc3339())
         .bind(vm.created_at.to_rfc3339())
@@ -1017,6 +1069,128 @@ impl BoxdStore {
             updated_at: parse_ts(row.get("updated_at")),
         })
     }
+
+    // --- Per-VM Persistent Event Timeline (v2.7) ---
+
+    pub async fn record_vm_event(
+        &self,
+        vm_id: &str,
+        kind: &str,
+        message: &str,
+        metadata: &serde_json::Value,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let meta_s = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO vm_events (vm_id, kind, message, metadata_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(vm_id)
+        .bind(kind)
+        .bind(truncate_utf8(message, 1024))
+        .bind(&meta_s)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let _ = sqlx::query(
+            r#"
+            DELETE FROM vm_events
+            WHERE vm_id = ?1 AND id NOT IN (
+                SELECT id FROM vm_events WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2
+            )
+            "#,
+        )
+        .bind(vm_id)
+        .bind(MAX_VM_EVENTS_PER_VM)
+        .execute(&self.pool)
+        .await;
+        Ok(())
+    }
+
+    pub async fn list_vm_events(&self, vm_id: &str, limit: i64) -> Result<Vec<VmEventRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, vm_id, kind, message, metadata_json, created_at FROM vm_events WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(vm_id)
+        .bind(limit.clamp(1, MAX_VM_EVENTS_PER_VM))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let raw: String = r.get("metadata_json");
+                VmEventRecord {
+                    id: r.get("id"),
+                    vm_id: r.get("vm_id"),
+                    kind: r.get("kind"),
+                    message: r.get("message"),
+                    metadata: serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({})),
+                    created_at: parse_ts(r.get("created_at")),
+                }
+            })
+            .collect())
+    }
+
+    // --- Dynamic `repo@ref` Templates (v2.7) ---
+
+    pub async fn upsert_repo_template(&self, tpl: &RepoTemplateRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO repo_templates (
+                id, repo_url, git_ref, resolved_commit, snapshot_path, status, error, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(repo_url, git_ref) DO UPDATE SET
+                resolved_commit = excluded.resolved_commit,
+                snapshot_path = excluded.snapshot_path,
+                status = excluded.status,
+                error = excluded.error,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&tpl.id)
+        .bind(&tpl.repo_url)
+        .bind(&tpl.git_ref)
+        .bind(&tpl.resolved_commit)
+        .bind(&tpl.snapshot_path)
+        .bind(&tpl.status)
+        .bind(&tpl.error)
+        .bind(tpl.created_at.to_rfc3339())
+        .bind(tpl.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_repo_template(&self, repo_url: &str, git_ref: &str) -> Result<Option<RepoTemplateRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM repo_templates WHERE repo_url = ?1 AND git_ref = ?2 LIMIT 1",
+        )
+        .bind(repo_url)
+        .bind(git_ref)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_repo_template))
+    }
+
+    pub async fn list_repo_templates(&self) -> Result<Vec<RepoTemplateRecord>> {
+        let rows = sqlx::query("SELECT * FROM repo_templates ORDER BY updated_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(row_to_repo_template).collect())
+    }
+}
+
+fn row_to_repo_template(r: sqlx::sqlite::SqliteRow) -> RepoTemplateRecord {
+    RepoTemplateRecord {
+        id: r.get("id"),
+        repo_url: r.get("repo_url"),
+        git_ref: r.get("git_ref"),
+        resolved_commit: r.get("resolved_commit"),
+        snapshot_path: r.get("snapshot_path"),
+        status: r.get("status"),
+        error: r.get("error"),
+        created_at: parse_ts(r.get("created_at")),
+        updated_at: parse_ts(r.get("updated_at")),
+    }
 }
 
 fn row_to_api_token(r: sqlx::sqlite::SqliteRow) -> ApiTokenRecord {
@@ -1091,6 +1265,8 @@ fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
         volume_path: r.get("volume_path"),
         owner: r.try_get("owner").ok().flatten(),
         labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
+        created_by: r.try_get("created_by").ok().flatten(),
+        token_id: r.try_get("token_id").ok().flatten(),
         last_active_at: parse_ts(r.get("last_active_at")),
         last_started_at: parse_ts(r.get("last_started_at")),
         created_at: parse_ts(r.get("created_at")),

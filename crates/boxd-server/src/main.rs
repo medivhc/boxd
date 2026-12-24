@@ -110,6 +110,14 @@ async fn main() -> anyhow::Result<()> {
                             let _ = store
                                 .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
                                 .await;
+                            let _ = store
+                                .record_vm_event(
+                                    &vm.id,
+                                    "vm_reconciled_stopped",
+                                    "startup reconciliation reset stale running state to stopped (disk preserved)",
+                                    &serde_json::json!({ "previous_state": "running" }),
+                                )
+                                .await;
                             tracing::warn!(vm_id = %vm.id, "reconciled orphaned running VM -> stopped (disk preserved)");
                             reconciled_running += 1;
                         }
@@ -118,6 +126,14 @@ async fn main() -> anyhow::Result<()> {
                         if !rt.mem_snapshot_exists(&vm.id).await {
                             let _ = store
                                 .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
+                                .await;
+                            let _ = store
+                                .record_vm_event(
+                                    &vm.id,
+                                    "vm_reconciled_stopped",
+                                    "startup reconciliation reset paused VM missing mem snapshot to stopped",
+                                    &serde_json::json!({ "previous_state": "paused" }),
+                                )
                                 .await;
                             tracing::warn!(vm_id = %vm.id, "reconciled paused VM missing mem snapshot -> stopped (disk preserved)");
                             reconciled_paused += 1;
@@ -142,9 +158,33 @@ async fn main() -> anyhow::Result<()> {
     let reaper_events = events.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut warned_leases: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             ticker.tick().await;
             let now = chrono::Utc::now();
+            // Emit one-shot lease expiry warning when remaining lease <= 300s (v2.7).
+            if let Ok(active_leases) = reaper_store.active_lease_expiries(now).await {
+                for (vm_id, exp) in active_leases {
+                    let rem = exp.signed_duration_since(now).num_seconds();
+                    if rem <= 300 {
+                        let key = format!("{vm_id}@{}", exp.timestamp());
+                        if warned_leases.insert(key) {
+                            let msg = format!("activity lease expires in {rem}s");
+                            let meta = serde_json::json!({ "vm_id": vm_id, "expires_at": exp.to_rfc3339(), "remaining_secs": rem });
+                            let _ = reaper_store.record_vm_event(&vm_id, "vm_lease_expiring_soon", &msg, &meta).await;
+                            let _ = reaper_events.send(serde_json::json!({
+                                "kind": "vm_lease_expiring_soon",
+                                "ts": now.to_rfc3339(),
+                                "data": meta,
+                            }));
+                            tracing::info!(%vm_id, remaining_secs = rem, "lease expiring soon warning emitted");
+                        }
+                    }
+                }
+                if warned_leases.len() > 2000 {
+                    warned_leases.clear();
+                }
+            }
             let Ok(vms) = reaper_store.list_vms().await else {
                 continue;
             };
@@ -194,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
                             "vm_idle_stopped"
                         };
                         tracing::info!(vm_id = %vm.id, idle_secs, kind, "idle reaper transitioned VM");
+                        let _ = reaper_store.record_vm_event(&vm.id, kind, "idle reaper transitioned VM", &serde_json::json!({ "idle_secs": idle_secs })).await;
                         let _ = reaper_events.send(serde_json::json!({
                             "kind": kind,
                             "ts": now.to_rfc3339(),
@@ -210,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
                                 .await;
                             paused_count = paused_count.saturating_sub(1);
                             tracing::info!(vm_id = %vm.id, "idle reaper downgraded Paused -> Stopped (disk preserved)");
+                            let _ = reaper_store.record_vm_event(&vm.id, "vm_paused_downgraded", "idle reaper downgraded paused -> stopped (disk preserved)", &serde_json::json!({})).await;
                             let _ = reaper_events.send(serde_json::json!({
                                 "kind": "vm_paused_downgraded",
                                 "ts": now.to_rfc3339(),

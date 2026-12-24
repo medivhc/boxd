@@ -210,13 +210,13 @@ echo "VM_ID=$VM_ID"
      -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
      -d '{"url":"https://example.com/src.tar.gz","path":"/data/workspace/src.tar.gz"}'
 
-   # 方式 3D：分片上传 + 断点续传查询（传 dest_path 可自动搬运入 Guest，extract=true 自动解压 .tar.gz）
+   # 方式 3D：分片上传 + 断点续传查询（传 dest_path 可自动搬运入 Guest；extract=true 时 dest_path 即解压目标目录名本身，不会自动去掉 .tar.gz 后缀）
    curl -fsS -X PUT "$BOXD_API_URL/v1/vms/$VM_ID/files/chunk?upload_id=u1&index=0" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" --data-binary @part0.bin
    curl -fsS "$BOXD_API_URL/v1/vms/$VM_ID/files/uploads/u1" -H "Authorization: Bearer $BOXD_API_TOKEN"
    curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/files/commit" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
-     -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz","dest_path":"/data/workspace/bundle.tar.gz"}'
+     -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz","dest_path":"/data/workspace/src","extract":true}'
    ```
 
 ### 4.4 执行命令、异步长任务与 Rust 极速编译（`sccache` 只读共享缓存）

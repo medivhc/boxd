@@ -81,7 +81,7 @@
 | `POST` | `/v1/vms/:id/files/fetch` | `{ "url": "https://...", "path": "/data/workspace/...", "sha256?" }` | `200` | 由 L2 服务端直接 `curl` 拉取（绕开弱 Nexus 中继），可选校验 `sha256` |
 | `PUT` | `/v1/vms/:id/files/chunk` | 查询参数 `upload_id`, `index`；原始二进制体（上限 `32 MiB`） | `200` | 幂等写入 `/var/lib/boxd/uploads/<id>/<upload_id>/<index:06>.part` |
 | `GET` | `/v1/vms/:id/files/uploads/:upload_id` | - | `200` | 查询已落盘分片列表 `parts: [{ index, bytes }]`、`totalBytes`，支持断点续传 |
-| `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name", "dest_path?", "extract?" }` | `200` | 流式按序拼接至 L1 `/var/lib/boxd/uploads/<id>/<dest_name>`；若提供 `dest_path`（限 `/data/workspace/`）则自动写入客机（`extract: true` 时自动按 `.tar.gz` 解压），返回 `stagedPath`、`guestPath`、`extracted`、`bytes`、`sha256` |
+| `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name", "dest_path?", "extract?" }` | `200` | 流式按序拼接至 L1 `/var/lib/boxd/uploads/<id>/<dest_name>`；若提供 `dest_path`（限 `/data/workspace/`）则自动写入客机；**当 `extract: true` 时，`dest_path` 直接作为解压目标目录名本身**（不会自动去掉 `.tar.gz` 后缀，请显式传目录名如 `/data/workspace/src`），返回 `stagedPath`、`guestPath`、`extracted`、`bytes`、`sha256` |
 | `GET` | `/v1/vms/:id/netcheck` | - | `200` | 一键诊断 L2 DNS、中科大 crates、`rustfs:9000`、GitHub、`CARGO_HOME`、swap 与 `/data` 剩余空间 |
 | `GET` | `/v1/vms/:id/logs` | 查询参数 `limit`（默认 `50`） | `200` | `{ "logs": [ExecLogRecord] }`（每 VM SQLite 最多保留 200 条） |
 | `GET` | `/v1/vms/:id/events` | 查询参数 `limit`（默认 `50`，上限 `500`） | `200` | 按 VM 持久化事件时间线（创建/启动/休眠/恢复/准入驱逐/租约更新与到期预警/启动对账/转后台任务） |

@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::firecracker::{FirecrackerVmConfig, NetworkInterface};
+use crate::firecracker::{FirecrackerVmConfig, NetworkInterface, validate_image_filename};
 use crate::guest_client::{GuestExecRequest, GuestExecResponse, GuestVsockClient};
 use crate::net::{guest_ip_for_slot, guest_mac_for_slot, tap_name_for_vm};
+use crate::storage::file_disk_usage;
 use crate::vsock::VsockError;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,6 +25,8 @@ pub struct FirecrackerPaths {
     pub firecracker_bin: PathBuf,
     pub kernel_path: PathBuf,
     pub rootfs_ext4: PathBuf,
+    /// Directory containing selectable `*.ext4` rootfs images (defaults to `/var/lib/boxd/images` or `BOXD_IMAGES_DIR`).
+    pub images_dir: PathBuf,
     pub runtime_dir: PathBuf,
     /// Optional L1 bridge (e.g. `br-boxd-l2`). When set, each VM receives a dedicated
     /// `tap` device attached to this bridge and a deterministic `172.16.0.x/24` IPv4 address.
@@ -37,10 +40,16 @@ pub struct FirecrackerPaths {
 
 impl Default for FirecrackerPaths {
     fn default() -> Self {
+        let rootfs_ext4 = PathBuf::from("/var/lib/boxd/images/boxd-guest-rootfs.ext4");
+        let images_dir = rootfs_ext4
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/boxd/images"));
         Self {
             firecracker_bin: PathBuf::from("/usr/local/bin/firecracker"),
             kernel_path: PathBuf::from("/var/lib/boxd/kernels/vmlinux-fc-x86_64"),
-            rootfs_ext4: PathBuf::from("/var/lib/boxd/images/boxd-guest-rootfs.ext4"),
+            rootfs_ext4,
+            images_dir,
             runtime_dir: PathBuf::from("/run/boxd/vms"),
             l2_bridge: None,
             l2_gateway_ip: "172.16.0.1".to_string(),
@@ -48,6 +57,33 @@ impl Default for FirecrackerPaths {
             mem_snapshot_dir: PathBuf::from("/var/lib/boxd/storage/mem-snapshots"),
         }
     }
+}
+
+impl FirecrackerPaths {
+    /// Resolves `images_dir` from `BOXD_IMAGES_DIR` env var or `rootfs_ext4.parent()`.
+    pub fn resolve_images_dir_from_env(&mut self) {
+        if let Ok(v) = std::env::var("BOXD_IMAGES_DIR") {
+            if !v.trim().is_empty() {
+                self.images_dir = PathBuf::from(v.trim());
+                return;
+            }
+        }
+        if let Some(parent) = self.rootfs_ext4.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.images_dir = parent.to_path_buf();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImageInfo {
+    pub name: String,
+    pub filename: String,
+    pub path: PathBuf,
+    pub apparent_bytes: u64,
+    pub actual_bytes: u64,
+    pub is_default: bool,
 }
 
 pub struct RunningVm {
@@ -234,12 +270,104 @@ impl FirecrackerManager {
         }
     }
 
+    pub fn paths(&self) -> &FirecrackerPaths {
+        &self.paths
+    }
+
+    /// Resolves an optional image name (e.g. `"android-build-v1"` or `"android-build-v1.ext4"`)
+    /// to an existing rootfs path. `None` / `""` / `"default"` returns the configured default rootfs.
+    pub fn resolve_rootfs_path(&self, image: Option<&str>) -> Result<PathBuf> {
+        let Some(raw) = image else {
+            return Ok(self.paths.rootfs_ext4.clone());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "default" {
+            return Ok(self.paths.rootfs_ext4.clone());
+        }
+        let filename = validate_image_filename(trimmed)?;
+        let candidate = self.paths.images_dir.join(&filename);
+        let meta = std::fs::metadata(&candidate).with_context(|| {
+            format!(
+                "rootfs image '{trimmed}' not found at {}",
+                candidate.display()
+            )
+        })?;
+        if !meta.is_file() {
+            bail!(
+                "rootfs image '{trimmed}' at {} is not a regular file",
+                candidate.display()
+            );
+        }
+        Ok(candidate)
+    }
+
+    /// Scans `paths.images_dir` for `*.ext4` images (following symlinks via `std::fs::metadata`).
+    pub fn list_images(&self) -> Vec<ImageInfo> {
+        let Ok(rd) = std::fs::read_dir(&self.paths.images_dir) else {
+            return Vec::new();
+        };
+        let default_canon = std::fs::canonicalize(&self.paths.rootfs_ext4).ok();
+        let default_name = self
+            .paths
+            .rootfs_ext4
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+
+        let mut items = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(filename) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !filename.ends_with(".ext4") {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = filename.strip_suffix(".ext4").unwrap_or(&filename).to_string();
+            let (apparent_bytes, actual_bytes) = file_disk_usage(&path);
+            let is_default = path == self.paths.rootfs_ext4
+                || filename == default_name
+                || default_canon
+                    .as_ref()
+                    .and_then(|dc| std::fs::canonicalize(&path).ok().map(|pc| &pc == dc))
+                    .unwrap_or(false);
+            items.push(ImageInfo {
+                name,
+                filename,
+                path,
+                apparent_bytes,
+                actual_bytes,
+                is_default,
+            });
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items
+    }
+
     pub async fn start_vm(
         &self,
         vm_id: &str,
         data_disk: &Path,
         vcpus: u32,
         mem_mib: u32,
+    ) -> Result<GuestVsockClient> {
+        self.start_vm_with_rootfs(vm_id, data_disk, vcpus, mem_mib, None)
+            .await
+    }
+
+    pub async fn start_vm_with_rootfs(
+        &self,
+        vm_id: &str,
+        data_disk: &Path,
+        vcpus: u32,
+        mem_mib: u32,
+        rootfs_override: Option<&Path>,
     ) -> Result<GuestVsockClient> {
         let vm_dir = self.paths.runtime_dir.join(vm_id);
         let _ = tokio::fs::remove_dir_all(&vm_dir).await;
@@ -282,9 +410,10 @@ impl FirecrackerManager {
         };
         let tap_name_opt = tap_iface.as_ref().map(|t| t.host_dev_name.clone());
 
+        let rootfs_path = rootfs_override.unwrap_or(&self.paths.rootfs_ext4);
         let mut cfg = match FirecrackerVmConfig::dual_disk(
             &self.paths.kernel_path,
-            &self.paths.rootfs_ext4,
+            rootfs_path,
             data_disk,
             &vsock_uds,
             cid,
@@ -732,7 +861,69 @@ impl FirecrackerManager {
             .map(|v| crate::fc_api::FirecrackerApiClient::new(&v.api_sock))
     }
 
+    pub fn mem_snapshot_dir_bytes(&self, vm_id: &str) -> u64 {
+        crate::storage::dir_size_bytes(&self.mem_snapshot_path(vm_id))
+    }
+
     pub async fn active_count(&self) -> usize {
         self.vms.lock().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_and_lists_images_with_symlinks_and_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!("boxd-rt-images-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let img_dir = base.join("images");
+        let backing_dir = base.join("storage");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::create_dir_all(&backing_dir).unwrap();
+
+        let default_img = img_dir.join("dev-full-v1.ext4");
+        std::fs::write(&default_img, vec![0u8; 4096]).unwrap();
+
+        let android_backing = backing_dir.join("android-build-v1.ext4");
+        std::fs::write(&android_backing, vec![1u8; 8192]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&android_backing, img_dir.join("android-build-v1.ext4")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(img_dir.join("android-build-v1.ext4"), vec![1u8; 8192]).unwrap();
+
+        let mut paths = FirecrackerPaths::default();
+        paths.rootfs_ext4 = default_img.clone();
+        paths.images_dir = img_dir.clone();
+        let mgr = FirecrackerManager::new(paths);
+
+        assert_eq!(mgr.resolve_rootfs_path(None).unwrap(), default_img);
+        assert_eq!(mgr.resolve_rootfs_path(Some("")).unwrap(), default_img);
+        assert_eq!(mgr.resolve_rootfs_path(Some("default")).unwrap(), default_img);
+        assert_eq!(
+            mgr.resolve_rootfs_path(Some("android-build-v1")).unwrap(),
+            img_dir.join("android-build-v1.ext4")
+        );
+        assert_eq!(
+            mgr.resolve_rootfs_path(Some("android-build-v1.ext4")).unwrap(),
+            img_dir.join("android-build-v1.ext4")
+        );
+
+        assert!(mgr.resolve_rootfs_path(Some("../etc/passwd")).is_err());
+        assert!(mgr.resolve_rootfs_path(Some("a/b")).is_err());
+        assert!(mgr.resolve_rootfs_path(Some("a\\b")).is_err());
+        assert!(mgr.resolve_rootfs_path(Some(".hidden")).is_err());
+        assert!(mgr.resolve_rootfs_path(Some("missing-image")).is_err());
+
+        let listed = mgr.list_images();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "android-build-v1");
+        assert!(!listed[0].is_default);
+        assert_eq!(listed[0].apparent_bytes, 8192);
+        assert_eq!(listed[1].name, "dev-full-v1");
+        assert!(listed[1].is_default);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

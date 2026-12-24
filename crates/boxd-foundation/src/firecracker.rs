@@ -128,6 +128,35 @@ pub fn check_min_version(raw: &str, min: (u32, u32, u32)) -> anyhow::Result<(u32
     Ok(parsed)
 }
 
+/// Validates and normalizes an image name (`"android-build-v1"` or `"android-build-v1.ext4"`).
+/// Rejects path separators, `..`, leading dots, or characters outside `[A-Za-z0-9._-]`.
+pub fn validate_image_filename(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("image name must not be empty");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        anyhow::bail!("invalid image name '{trimmed}': path traversal is not allowed");
+    }
+    if trimmed.starts_with('.') {
+        anyhow::bail!("invalid image name '{trimmed}': must not start with '.'");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        anyhow::bail!("invalid image name '{trimmed}': allowed characters are [A-Za-z0-9._-]");
+    }
+    if trimmed.ends_with(".ext4") {
+        if trimmed.len() <= 5 {
+            anyhow::bail!("invalid image name '{trimmed}'");
+        }
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}.ext4"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

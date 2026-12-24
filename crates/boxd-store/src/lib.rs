@@ -1,5 +1,14 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
 use anyhow::{Context, Result};
-use boxd_domain::vm::{VmRecord, VmState};
+use boxd_domain::{
+    project::{CacheNamespaceRecord, CacheObjectRecord, CacheScopeStats, CacheStats},
+    scheduler::{
+        CostReport, QuotaRecord, QuotaScopeType, QuotaViolation, ScopeCostSummary, VmStateCounts,
+    },
+    vm::{VmRecord, VmState},
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
@@ -168,10 +177,15 @@ impl BoxdStore {
                 vcpus INTEGER NOT NULL,
                 mem_mib INTEGER NOT NULL,
                 volume_path TEXT,
+                image TEXT,
                 owner TEXT,
                 labels_json TEXT NOT NULL DEFAULT '{}',
                 created_by TEXT,
                 token_id TEXT,
+                accumulated_runtime_secs INTEGER NOT NULL DEFAULT 0,
+                stopped_ttl_secs INTEGER,
+                archived_at TEXT,
+                ttl_protected INTEGER NOT NULL DEFAULT 0,
                 last_active_at TEXT NOT NULL,
                 last_started_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
@@ -271,11 +285,58 @@ impl BoxdStore {
                 updated_at TEXT NOT NULL,
                 UNIQUE(repo_url, git_ref)
             );
+            CREATE TABLE IF NOT EXISTS cache_namespaces (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                vm_id TEXT,
+                owner TEXT,
+                token_id TEXT,
+                access_key TEXT UNIQUE NOT NULL,
+                secret_key TEXT NOT NULL,
+                writable INTEGER NOT NULL DEFAULT 1,
+                allow_protected_write INTEGER NOT NULL DEFAULT 0,
+                fallback_prefixes_json TEXT NOT NULL DEFAULT '[]',
+                max_bytes INTEGER,
+                revoked_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cache_ns_proj_branch ON cache_namespaces(project_id, branch);
+            CREATE INDEX IF NOT EXISTS idx_cache_ns_vm ON cache_namespaces(vm_id);
+            CREATE INDEX IF NOT EXISTS idx_cache_ns_ak ON cache_namespaces(access_key);
+            CREATE TABLE IF NOT EXISTS cache_objects (
+                object_key TEXT PRIMARY KEY,
+                bucket TEXT NOT NULL,
+                namespace_id TEXT,
+                project_id TEXT,
+                branch TEXT,
+                owner TEXT,
+                token_id TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                protected INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cache_objects_lru ON cache_objects(protected, last_accessed_at ASC, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_cache_objects_ns ON cache_objects(namespace_id, last_accessed_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_cache_objects_proj ON cache_objects(project_id, owner, token_id);
+            CREATE TABLE IF NOT EXISTS quotas (
+                scope_type TEXT NOT NULL,
+                scope_id TEXT NOT NULL,
+                max_vms INTEGER,
+                max_running_vms INTEGER,
+                max_disk_bytes INTEGER,
+                max_runtime_secs INTEGER,
+                max_cache_bytes INTEGER,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (scope_type, scope_id)
+            );
             "#,
         )
         .execute(&self.pool)
         .await?;
-        // Safe idempotent column additions for existing databases upgraded from v2.0-v2.6.
+        // Safe idempotent column additions for existing databases upgraded from v2.0-v2.7.
         for col_sql in [
             "ALTER TABLE exec_tasks ADD COLUMN stdout_total_bytes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stderr_total_bytes INTEGER NOT NULL DEFAULT 0",
@@ -285,6 +346,11 @@ impl BoxdStore {
             "ALTER TABLE vms ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE vms ADD COLUMN created_by TEXT",
             "ALTER TABLE vms ADD COLUMN token_id TEXT",
+            "ALTER TABLE vms ADD COLUMN image TEXT",
+            "ALTER TABLE vms ADD COLUMN accumulated_runtime_secs INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE vms ADD COLUMN stopped_ttl_secs INTEGER",
+            "ALTER TABLE vms ADD COLUMN archived_at TEXT",
+            "ALTER TABLE vms ADD COLUMN ttl_protected INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = sqlx::query(col_sql).execute(&self.pool).await;
         }
@@ -347,9 +413,10 @@ impl BoxdStore {
             r#"
             INSERT INTO vms (
                 id, name, project_id, branch, state, fork_of,
-                vcpus, mem_mib, volume_path, owner, labels_json, created_by, token_id,
+                vcpus, mem_mib, volume_path, image, owner, labels_json, created_by, token_id,
+                accumulated_runtime_secs, stopped_ttl_secs, archived_at, ttl_protected,
                 last_active_at, last_started_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             "#,
         )
         .bind(&vm.id)
@@ -361,10 +428,15 @@ impl BoxdStore {
         .bind(i64::from(vm.vcpus))
         .bind(i64::from(vm.mem_mib))
         .bind(&vm.volume_path)
+        .bind(&vm.image)
         .bind(&vm.owner)
         .bind(&labels_json)
         .bind(&vm.created_by)
         .bind(&vm.token_id)
+        .bind(vm.accumulated_runtime_secs)
+        .bind(vm.stopped_ttl_secs)
+        .bind(vm.archived_at.map(|d| d.to_rfc3339()))
+        .bind(if vm.ttl_protected { 1i64 } else { 0i64 })
         .bind(vm.last_active_at.to_rfc3339())
         .bind(vm.last_started_at.to_rfc3339())
         .bind(vm.created_at.to_rfc3339())
@@ -394,16 +466,29 @@ impl BoxdStore {
         Ok(())
     }
 
-    /// Soft-deletes a VM and renames its unique `name` so the original name can be reused (B7).
+    /// Soft-deletes a VM, atomically accumulates any running duration, and renames its unique `name`
+    /// so the original name can be reused (B7).
     pub async fn soft_delete_vm(&self, id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let archived_suffix = format!("__del_{id}");
-        sqlx::query("UPDATE vms SET state = 'deleted', name = name || ?1, last_active_at = ?2 WHERE id = ?3")
-            .bind(&archived_suffix)
-            .bind(&now)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            r#"
+            UPDATE vms
+            SET accumulated_runtime_secs = CASE
+                    WHEN state = 'running' THEN accumulated_runtime_secs + MAX(0, CAST(strftime('%s', ?2) - strftime('%s', COALESCE(last_started_at, ?2)) AS INTEGER))
+                    ELSE accumulated_runtime_secs
+                END,
+                state = 'deleted',
+                name = name || ?1,
+                last_active_at = ?2
+            WHERE id = ?3
+            "#,
+        )
+        .bind(&archived_suffix)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -422,24 +507,166 @@ impl BoxdStore {
         Ok(rows.into_iter().map(row_to_vm).collect())
     }
 
+    pub async fn list_all_vms(&self, include_deleted: bool) -> Result<Vec<VmRecord>> {
+        if !include_deleted {
+            return self.list_vms().await;
+        }
+        let rows = sqlx::query("SELECT * FROM vms ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(row_to_vm).collect())
+    }
+
+    /// Transitions a VM's state while atomically accumulating running runtime seconds whenever
+    /// leaving (or re-starting from) `state = 'running'`.
     pub async fn update_vm_state(&self, id: &str, state: VmState, touch_started: bool) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         if touch_started {
-            sqlx::query("UPDATE vms SET state = ?1, last_active_at = ?2, last_started_at = ?2 WHERE id = ?3")
-                .bind(state.as_str())
-                .bind(&now)
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                r#"
+                UPDATE vms
+                SET accumulated_runtime_secs = CASE
+                        WHEN state = 'running' THEN accumulated_runtime_secs + MAX(0, CAST(strftime('%s', ?2) - strftime('%s', COALESCE(last_started_at, ?2)) AS INTEGER))
+                        ELSE accumulated_runtime_secs
+                    END,
+                    state = ?1,
+                    last_active_at = ?2,
+                    last_started_at = ?2
+                WHERE id = ?3
+                "#,
+            )
+            .bind(state.as_str())
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         } else {
-            sqlx::query("UPDATE vms SET state = ?1, last_active_at = ?2 WHERE id = ?3")
-                .bind(state.as_str())
-                .bind(&now)
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                r#"
+                UPDATE vms
+                SET accumulated_runtime_secs = CASE
+                        WHEN state = 'running' THEN accumulated_runtime_secs + MAX(0, CAST(strftime('%s', ?2) - strftime('%s', COALESCE(last_started_at, ?2)) AS INTEGER))
+                        ELSE accumulated_runtime_secs
+                    END,
+                    state = ?1,
+                    last_active_at = ?2
+                WHERE id = ?3
+                "#,
+            )
+            .bind(state.as_str())
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         }
         Ok(())
+    }
+
+    /// Marks a stopped VM as `archived`, records `archived_at`, and clears `volume_path = NULL`.
+    pub async fn archive_vm(&self, id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            UPDATE vms
+            SET state = 'archived',
+                archived_at = ?1,
+                volume_path = NULL,
+                last_active_at = ?1
+            WHERE id = ?2 AND state = 'stopped'
+            "#,
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_vm_ttl(
+        &self,
+        vm_id: &str,
+        stopped_ttl_secs: Option<i64>,
+        ttl_protected: bool,
+    ) -> Result<Option<VmRecord>> {
+        sqlx::query(
+            "UPDATE vms SET stopped_ttl_secs = ?1, ttl_protected = ?2 WHERE id = ?3 AND state != 'deleted'",
+        )
+        .bind(stopped_ttl_secs)
+        .bind(if ttl_protected { 1i64 } else { 0i64 })
+        .bind(vm_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_vm(vm_id).await
+    }
+
+    /// Lists `stopped` VMs eligible for automatic TTL archive/reclaim.
+    /// Guarantees existing VMs with `stopped_ttl_secs = NULL` are NEVER selected when
+    /// `global_ttl_secs <= 0` (`BOXD_STOPPED_TTL_MODE=off`) or before `grace_cutoff`.
+    pub async fn list_ttl_candidates(
+        &self,
+        now: DateTime<Utc>,
+        global_ttl_secs: i64,
+        grace_cutoff: Option<DateTime<Utc>>,
+    ) -> Result<Vec<VmRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM vms WHERE state = 'stopped' AND ttl_protected = 0 ORDER BY last_active_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let active_leases = self.active_lease_expiries(now).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let vm = row_to_vm(row);
+            if active_leases.contains_key(&vm.id) {
+                continue;
+            }
+            let idle_secs = now.signed_duration_since(vm.last_active_at).num_seconds();
+            let eligible = match vm.stopped_ttl_secs {
+                Some(per_vm_ttl) if per_vm_ttl > 0 => idle_secs >= per_vm_ttl,
+                Some(_) => false,
+                None => {
+                    if global_ttl_secs <= 0 {
+                        false
+                    } else if let Some(cutoff) = grace_cutoff {
+                        vm.created_at >= cutoff && idle_secs >= global_ttl_secs
+                    } else {
+                        idle_secs >= global_ttl_secs
+                    }
+                }
+            };
+            if eligible {
+                out.push(vm);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists `stopped` VMs eligible for an explicit admin TTL sweep with an explicit `ttl_secs` threshold.
+    /// Still strictly respects `ttl_protected = 0` and active `activity_leases`.
+    pub async fn list_admin_ttl_candidates(
+        &self,
+        now: DateTime<Utc>,
+        ttl_secs: i64,
+    ) -> Result<Vec<VmRecord>> {
+        let threshold = ttl_secs.max(0);
+        let rows = sqlx::query(
+            "SELECT * FROM vms WHERE state = 'stopped' AND ttl_protected = 0 ORDER BY last_active_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let active_leases = self.active_lease_expiries(now).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let vm = row_to_vm(row);
+            if active_leases.contains_key(&vm.id) {
+                continue;
+            }
+            let idle_secs = now.signed_duration_since(vm.last_active_at).num_seconds();
+            if idle_secs >= threshold {
+                out.push(vm);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn update_vm_volume(&self, id: &str, volume_path: &str) -> Result<()> {
@@ -1177,6 +1404,925 @@ impl BoxdStore {
             .await?;
         Ok(rows.into_iter().map(row_to_repo_template).collect())
     }
+
+    // --- `sccache` Namespaces & Objects (v2.8 / #9) ---
+
+    pub async fn insert_cache_namespace(&self, ns: &CacheNamespaceRecord) -> Result<(), StoreError> {
+        let fallback_json = serde_json::to_string(&ns.fallback_prefixes).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            r#"
+            INSERT INTO cache_namespaces (
+                id, project_id, branch, prefix, vm_id, owner, token_id,
+                access_key, secret_key, writable, allow_protected_write,
+                fallback_prefixes_json, max_bytes, revoked_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "#,
+        )
+        .bind(&ns.id)
+        .bind(&ns.project_id)
+        .bind(&ns.branch)
+        .bind(&ns.prefix)
+        .bind(&ns.vm_id)
+        .bind(&ns.owner)
+        .bind(&ns.token_id)
+        .bind(&ns.access_key)
+        .bind(&ns.secret_key)
+        .bind(if ns.writable { 1i64 } else { 0i64 })
+        .bind(if ns.allow_protected_write { 1i64 } else { 0i64 })
+        .bind(&fallback_json)
+        .bind(ns.max_bytes.map(|v| v as i64))
+        .bind(ns.revoked_at.map(|d| d.to_rfc3339()))
+        .bind(ns.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Other(e.into()))?;
+        Ok(())
+    }
+
+    pub async fn get_cache_namespace(&self, id: &str) -> Result<Option<CacheNamespaceRecord>> {
+        let row = sqlx::query("SELECT * FROM cache_namespaces WHERE id = ?1 LIMIT 1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(row_to_cache_namespace))
+    }
+
+    pub async fn find_active_cache_namespace_by_access_key(
+        &self,
+        access_key: &str,
+    ) -> Result<Option<CacheNamespaceRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM cache_namespaces WHERE access_key = ?1 AND revoked_at IS NULL LIMIT 1",
+        )
+        .bind(access_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_cache_namespace))
+    }
+
+    pub async fn find_active_cache_namespace_for_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+    ) -> Result<Option<CacheNamespaceRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM cache_namespaces WHERE project_id = ?1 AND branch = ?2 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(branch)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_cache_namespace))
+    }
+
+    pub async fn list_cache_namespaces(
+        &self,
+        project_id: Option<&str>,
+        include_revoked: bool,
+    ) -> Result<Vec<CacheNamespaceRecord>> {
+        let rows = match (project_id, include_revoked) {
+            (Some(p), true) => {
+                sqlx::query("SELECT * FROM cache_namespaces WHERE project_id = ?1 ORDER BY created_at DESC")
+                    .bind(p)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (Some(p), false) => {
+                sqlx::query("SELECT * FROM cache_namespaces WHERE project_id = ?1 AND revoked_at IS NULL ORDER BY created_at DESC")
+                    .bind(p)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, true) => {
+                sqlx::query("SELECT * FROM cache_namespaces ORDER BY created_at DESC")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, false) => {
+                sqlx::query("SELECT * FROM cache_namespaces WHERE revoked_at IS NULL ORDER BY created_at DESC")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        Ok(rows.into_iter().map(row_to_cache_namespace).collect())
+    }
+
+    pub async fn revoke_cache_namespace(&self, id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE cache_namespaces SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn revoke_cache_namespaces_for_vm(&self, vm_id: &str) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE cache_namespaces SET revoked_at = ?1 WHERE vm_id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(vm_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn upsert_cache_object(&self, obj: &CacheObjectRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO cache_objects (
+                object_key, bucket, namespace_id, project_id, branch, owner, token_id,
+                size_bytes, protected, last_accessed_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(object_key) DO UPDATE SET
+                bucket = excluded.bucket,
+                namespace_id = COALESCE(excluded.namespace_id, cache_objects.namespace_id),
+                project_id = COALESCE(excluded.project_id, cache_objects.project_id),
+                branch = COALESCE(excluded.branch, cache_objects.branch),
+                owner = COALESCE(excluded.owner, cache_objects.owner),
+                token_id = COALESCE(excluded.token_id, cache_objects.token_id),
+                size_bytes = excluded.size_bytes,
+                protected = excluded.protected,
+                last_accessed_at = excluded.last_accessed_at
+            "#,
+        )
+        .bind(&obj.object_key)
+        .bind(&obj.bucket)
+        .bind(&obj.namespace_id)
+        .bind(&obj.project_id)
+        .bind(&obj.branch)
+        .bind(&obj.owner)
+        .bind(&obj.token_id)
+        .bind(obj.size_bytes as i64)
+        .bind(if obj.protected { 1i64 } else { 0i64 })
+        .bind(obj.last_accessed_at.to_rfc3339())
+        .bind(obj.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn touch_cache_object_access(&self, object_key: &str, at: DateTime<Utc>) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE cache_objects SET last_accessed_at = ?1 WHERE object_key = ?2",
+        )
+        .bind(at.to_rfc3339())
+        .bind(object_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_cache_object(&self, object_key: &str) -> Result<Option<CacheObjectRecord>> {
+        let row = sqlx::query("SELECT * FROM cache_objects WHERE object_key = ?1 LIMIT 1")
+            .bind(object_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(row_to_cache_object))
+    }
+
+    /// Lists cache objects ordered for LRU eviction (oldest `last_accessed_at`, `created_at` first;
+    /// `.sccache_check` sentinel files evicted last). Excludes `protected = 1` unless `include_protected`.
+    pub async fn list_lru_evictable_cache_objects(
+        &self,
+        namespace_id: Option<&str>,
+        include_protected: bool,
+        limit: i64,
+    ) -> Result<Vec<CacheObjectRecord>> {
+        let lim = limit.clamp(1, 50_000);
+        let rows = match (namespace_id, include_protected) {
+            (Some(ns), false) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM cache_objects
+                    WHERE namespace_id = ?1 AND protected = 0
+                    ORDER BY CASE WHEN object_key LIKE '%/.sccache_check' THEN 1 ELSE 0 END ASC,
+                             last_accessed_at ASC, created_at ASC
+                    LIMIT ?2
+                    "#,
+                )
+                .bind(ns)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(ns), true) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM cache_objects
+                    WHERE namespace_id = ?1
+                    ORDER BY CASE WHEN object_key LIKE '%/.sccache_check' THEN 1 ELSE 0 END ASC,
+                             last_accessed_at ASC, created_at ASC
+                    LIMIT ?2
+                    "#,
+                )
+                .bind(ns)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, false) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM cache_objects
+                    WHERE protected = 0
+                    ORDER BY CASE WHEN object_key LIKE '%/.sccache_check' THEN 1 ELSE 0 END ASC,
+                             last_accessed_at ASC, created_at ASC
+                    LIMIT ?1
+                    "#,
+                )
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, true) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM cache_objects
+                    ORDER BY CASE WHEN object_key LIKE '%/.sccache_check' THEN 1 ELSE 0 END ASC,
+                             last_accessed_at ASC, created_at ASC
+                    LIMIT ?1
+                    "#,
+                )
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows.into_iter().map(row_to_cache_object).collect())
+    }
+
+    pub async fn namespace_cache_usage(&self, namespace_id: &str) -> Result<(u64, u64)> {
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes, COUNT(*) AS cnt FROM cache_objects WHERE namespace_id = ?1",
+        )
+        .bind(namespace_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total = row.get::<i64, _>("total_bytes").max(0) as u64;
+        let cnt = row.get::<i64, _>("cnt").max(0) as u64;
+        Ok((total, cnt))
+    }
+
+    pub async fn delete_cache_object(&self, object_key: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM cache_objects WHERE object_key = ?1")
+            .bind(object_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_cache_objects(&self, object_keys: &[String]) -> Result<u64> {
+        let mut deleted = 0u64;
+        for chunk in object_keys.chunks(200) {
+            let mut tx = self.pool.begin().await?;
+            for k in chunk {
+                let res = sqlx::query("DELETE FROM cache_objects WHERE object_key = ?1")
+                    .bind(k)
+                    .execute(&mut *tx)
+                    .await?;
+                deleted += res.rows_affected();
+            }
+            tx.commit().await?;
+        }
+        Ok(deleted)
+    }
+
+    pub async fn cache_stats(&self) -> Result<CacheStats> {
+        let rows = sqlx::query("SELECT * FROM cache_objects").fetch_all(&self.pool).await?;
+        let mut stats = CacheStats::default();
+        let mut by_proj: BTreeMap<String, CacheScopeStats> = BTreeMap::new();
+        let mut by_ns: BTreeMap<String, CacheScopeStats> = BTreeMap::new();
+        let mut by_owner: BTreeMap<String, CacheScopeStats> = BTreeMap::new();
+        let mut by_token: BTreeMap<String, CacheScopeStats> = BTreeMap::new();
+
+        for r in rows {
+            let obj = row_to_cache_object(r);
+            stats.total_bytes = stats.total_bytes.saturating_add(obj.size_bytes);
+            stats.object_count = stats.object_count.saturating_add(1);
+            if obj.protected {
+                stats.protected_bytes = stats.protected_bytes.saturating_add(obj.size_bytes);
+            } else {
+                stats.evictable_bytes = stats.evictable_bytes.saturating_add(obj.size_bytes);
+            }
+
+            let add_scope = |map: &mut BTreeMap<String, CacheScopeStats>, key: String| {
+                let entry = map.entry(key.clone()).or_insert_with(|| CacheScopeStats {
+                    scope: key,
+                    ..Default::default()
+                });
+                entry.total_bytes = entry.total_bytes.saturating_add(obj.size_bytes);
+                entry.object_count = entry.object_count.saturating_add(1);
+                if obj.protected {
+                    entry.protected_bytes = entry.protected_bytes.saturating_add(obj.size_bytes);
+                } else {
+                    entry.evictable_bytes = entry.evictable_bytes.saturating_add(obj.size_bytes);
+                }
+            };
+
+            let proj_key = obj
+                .project_id
+                .clone()
+                .unwrap_or_else(|| "_unassigned".to_string());
+            add_scope(&mut by_proj, proj_key);
+
+            let ns_key = obj
+                .namespace_id
+                .clone()
+                .unwrap_or_else(|| "_upstream".to_string());
+            add_scope(&mut by_ns, ns_key);
+
+            let owner_key = obj.owner.clone().unwrap_or_else(|| "_unassigned".to_string());
+            add_scope(&mut by_owner, owner_key);
+
+            let token_key = obj.token_id.clone().unwrap_or_else(|| "_admin".to_string());
+            add_scope(&mut by_token, token_key);
+        }
+
+        stats.by_project = by_proj.into_values().collect();
+        stats.by_namespace = by_ns.into_values().collect();
+        stats.by_owner = by_owner.into_values().collect();
+        stats.by_token = by_token.into_values().collect();
+        Ok(stats)
+    }
+
+    // --- Quotas & Cost Aggregation (v2.8 / #10) ---
+
+    pub async fn upsert_quota(&self, q: &QuotaRecord) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO quotas (
+                scope_type, scope_id, max_vms, max_running_vms, max_disk_bytes,
+                max_runtime_secs, max_cache_bytes, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(scope_type, scope_id) DO UPDATE SET
+                max_vms = excluded.max_vms,
+                max_running_vms = excluded.max_running_vms,
+                max_disk_bytes = excluded.max_disk_bytes,
+                max_runtime_secs = excluded.max_runtime_secs,
+                max_cache_bytes = excluded.max_cache_bytes,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(q.scope_type.as_str())
+        .bind(&q.scope_id)
+        .bind(q.max_vms)
+        .bind(q.max_running_vms)
+        .bind(q.max_disk_bytes)
+        .bind(q.max_runtime_secs)
+        .bind(q.max_cache_bytes)
+        .bind(q.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_quota(
+        &self,
+        scope_type: QuotaScopeType,
+        scope_id: &str,
+    ) -> Result<Option<QuotaRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM quotas WHERE scope_type = ?1 AND scope_id = ?2 LIMIT 1",
+        )
+        .bind(scope_type.as_str())
+        .bind(scope_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(row_to_quota))
+    }
+
+    pub async fn list_quotas(
+        &self,
+        scope_type: Option<QuotaScopeType>,
+        scope_id: Option<&str>,
+    ) -> Result<Vec<QuotaRecord>> {
+        let rows = match (scope_type, scope_id) {
+            (Some(st), Some(sid)) => {
+                sqlx::query(
+                    "SELECT * FROM quotas WHERE scope_type = ?1 AND scope_id = ?2 ORDER BY scope_type, scope_id",
+                )
+                .bind(st.as_str())
+                .bind(sid)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(st), None) => {
+                sqlx::query("SELECT * FROM quotas WHERE scope_type = ?1 ORDER BY scope_id")
+                    .bind(st.as_str())
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, Some(sid)) => {
+                sqlx::query("SELECT * FROM quotas WHERE scope_id = ?1 ORDER BY scope_type")
+                    .bind(sid)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, None) => {
+                sqlx::query("SELECT * FROM quotas ORDER BY scope_type, scope_id")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        Ok(rows.into_iter().filter_map(row_to_quota).collect())
+    }
+
+    pub async fn delete_quota(&self, scope_type: QuotaScopeType, scope_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM quotas WHERE scope_type = ?1 AND scope_id = ?2")
+            .bind(scope_type.as_str())
+            .bind(scope_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Checks configured project/owner/token quotas before creating, forking, or resuming VMs.
+    pub async fn check_vm_quotas(
+        &self,
+        project_id: &str,
+        owner: Option<&str>,
+        token_id: Option<&str>,
+        additional_vms: i64,
+        additional_running_vms: i64,
+        additional_disk_bytes: i64,
+    ) -> Result<Option<QuotaViolation>> {
+        let mut scopes: Vec<(QuotaScopeType, &str)> = vec![(QuotaScopeType::Project, project_id)];
+        if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+            scopes.push((QuotaScopeType::Owner, o));
+        }
+        if let Some(t) = token_id.map(str::trim).filter(|s| !s.is_empty()) {
+            scopes.push((QuotaScopeType::Token, t));
+        }
+
+        let mut active_quotas = Vec::new();
+        for (st, sid) in scopes {
+            if let Some(q) = self.get_quota(st, sid).await? {
+                active_quotas.push(q);
+            }
+        }
+        if active_quotas.is_empty() {
+            return Ok(None);
+        }
+
+        let vms = self.list_vms().await?;
+        let now = Utc::now();
+
+        for q in active_quotas {
+            let matching: Vec<&VmRecord> = vms
+                .iter()
+                .filter(|vm| match q.scope_type {
+                    QuotaScopeType::Project => vm.project_id == q.scope_id,
+                    QuotaScopeType::Owner => vm.owner.as_deref() == Some(q.scope_id.as_str()),
+                    QuotaScopeType::Token => vm.token_id.as_deref() == Some(q.scope_id.as_str()),
+                })
+                .collect();
+
+            let cur_vms = matching.len() as i64;
+            let cur_running = matching.iter().filter(|v| v.state == VmState::Running).count() as i64;
+            let cur_disk_bytes: i64 = matching
+                .iter()
+                .filter_map(|v| v.volume_path.as_deref())
+                .map(|p| file_actual_bytes(Path::new(p)) as i64)
+                .sum();
+            let cur_runtime_secs: i64 = matching
+                .iter()
+                .map(|v| v.effective_runtime_secs(now))
+                .sum();
+
+            if additional_vms > 0 {
+                if let Some(limit) = q.max_vms {
+                    if cur_vms.saturating_add(additional_vms) > limit {
+                        return Ok(Some(QuotaViolation {
+                            scope_type: q.scope_type,
+                            scope_id: q.scope_id,
+                            metric: "max_vms".to_string(),
+                            limit,
+                            current: cur_vms,
+                            requested: cur_vms.saturating_add(additional_vms),
+                        }));
+                    }
+                }
+            }
+            if additional_running_vms > 0 {
+                if let Some(limit) = q.max_running_vms {
+                    if cur_running.saturating_add(additional_running_vms) > limit {
+                        return Ok(Some(QuotaViolation {
+                            scope_type: q.scope_type,
+                            scope_id: q.scope_id,
+                            metric: "max_running_vms".to_string(),
+                            limit,
+                            current: cur_running,
+                            requested: cur_running.saturating_add(additional_running_vms),
+                        }));
+                    }
+                }
+            }
+            if additional_disk_bytes > 0 {
+                if let Some(limit) = q.max_disk_bytes {
+                    if cur_disk_bytes.saturating_add(additional_disk_bytes) > limit {
+                        return Ok(Some(QuotaViolation {
+                            scope_type: q.scope_type,
+                            scope_id: q.scope_id,
+                            metric: "max_disk_bytes".to_string(),
+                            limit,
+                            current: cur_disk_bytes,
+                            requested: cur_disk_bytes.saturating_add(additional_disk_bytes),
+                        }));
+                    }
+                }
+            }
+            if (additional_vms > 0 || additional_running_vms > 0) && q.max_runtime_secs.is_some() {
+                let limit = q.max_runtime_secs.unwrap_or(i64::MAX);
+                if cur_runtime_secs >= limit {
+                    return Ok(Some(QuotaViolation {
+                        scope_type: q.scope_type,
+                        scope_id: q.scope_id,
+                        metric: "max_runtime_secs".to_string(),
+                        limit,
+                        current: cur_runtime_secs,
+                        requested: cur_runtime_secs,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Aggregates command execution duration (ms) per VM from `exec_logs` and `exec_tasks`
+    /// without double-counting async tasks that also write into `exec_logs`.
+    pub async fn exec_duration_by_vm(&self) -> Result<HashMap<String, i64>> {
+        let mut by_vm: HashMap<String, i64> = HashMap::new();
+        let log_rows = sqlx::query(
+            "SELECT vm_id, COALESCE(SUM(duration_ms), 0) AS total_ms FROM exec_logs GROUP BY vm_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in log_rows {
+            let vm_id: String = r.get("vm_id");
+            let ms: i64 = r.get("total_ms");
+            by_vm.insert(vm_id, ms.max(0));
+        }
+
+        let task_rows = sqlx::query(
+            "SELECT vm_id, COALESCE(SUM(COALESCE(duration_ms, 0)), 0) AS total_ms FROM exec_tasks GROUP BY vm_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for r in task_rows {
+            let vm_id: String = r.get("vm_id");
+            let ms: i64 = r.get("total_ms");
+            by_vm
+                .entry(vm_id)
+                .and_modify(|cur| {
+                    if ms > *cur {
+                        *cur = ms;
+                    }
+                })
+                .or_insert_with(|| ms.max(0));
+        }
+        Ok(by_vm)
+    }
+
+    /// Builds a complete cost/usage report aggregated by project, owner, and token.
+    pub async fn build_cost_report(
+        &self,
+        mem_snapshot_dir: Option<&Path>,
+        project_filter: Option<&str>,
+        owner_filter: Option<&str>,
+        token_filter: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<CostReport> {
+        let now = Utc::now();
+        let all_vms = self.list_all_vms(include_deleted).await?;
+        let exec_ms_map = self.exec_duration_by_vm().await?;
+        let tokens = self.list_api_tokens().await?;
+        let token_labels: HashMap<String, String> = tokens
+            .into_iter()
+            .map(|t| (t.id, t.label))
+            .collect();
+        let quotas = self.list_quotas(None, None).await?;
+        let quota_map: HashMap<(QuotaScopeType, String), QuotaRecord> = quotas
+            .into_iter()
+            .map(|q| ((q.scope_type, q.scope_id.clone()), q))
+            .collect();
+
+        let cache_rows = sqlx::query("SELECT * FROM cache_objects")
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut report = CostReport::default();
+        let mut by_project: BTreeMap<String, ScopeCostSummary> = BTreeMap::new();
+        let mut by_owner: BTreeMap<String, ScopeCostSummary> = BTreeMap::new();
+        let mut by_token: BTreeMap<String, ScopeCostSummary> = BTreeMap::new();
+
+        for vm in all_vms {
+            if let Some(pf) = project_filter {
+                if vm.project_id != pf {
+                    continue;
+                }
+            }
+            if let Some(of) = owner_filter {
+                if vm.owner.as_deref() != Some(of) {
+                    continue;
+                }
+            }
+            if let Some(tf) = token_filter {
+                if vm.token_id.as_deref() != Some(tf) {
+                    continue;
+                }
+            }
+
+            let runtime_secs = vm.effective_runtime_secs(now);
+            let vcpu_hours = (runtime_secs as f64 / 3600.0) * f64::from(vm.vcpus);
+            let mem_gib_hours = (runtime_secs as f64 / 3600.0) * (f64::from(vm.mem_mib) / 1024.0);
+            let exec_ms = exec_ms_map.get(&vm.id).copied().unwrap_or(0);
+            let (disk_apparent, disk_actual) = vm
+                .volume_path
+                .as_deref()
+                .map(|p| file_disk_usage_bytes(Path::new(p)))
+                .unwrap_or((0, 0));
+            let mem_snap = mem_snapshot_dir
+                .map(|dir| dir_size_bytes_local(&dir.join(&vm.id)))
+                .unwrap_or(0);
+
+            report.totals.vm_count += 1;
+            bump_state_count(&mut report.totals.by_state, vm.state);
+            report.totals.runtime_secs = report.totals.runtime_secs.saturating_add(runtime_secs);
+            report.totals.vcpu_hours += vcpu_hours;
+            report.totals.mem_gib_hours += mem_gib_hours;
+            report.totals.exec_duration_ms = report.totals.exec_duration_ms.saturating_add(exec_ms);
+            report.totals.disk_actual_bytes = report.totals.disk_actual_bytes.saturating_add(disk_actual);
+            report.totals.disk_apparent_bytes = report.totals.disk_apparent_bytes.saturating_add(disk_apparent);
+            report.totals.mem_snapshot_bytes = report.totals.mem_snapshot_bytes.saturating_add(mem_snap);
+
+            let owner_key = vm.owner.clone().unwrap_or_else(|| "_unassigned".to_string());
+            let token_key = vm.token_id.clone().unwrap_or_else(|| "_admin".to_string());
+            let token_lbl = vm
+                .token_id
+                .as_ref()
+                .and_then(|tid| token_labels.get(tid).cloned())
+                .or_else(|| Some("admin".to_string()));
+
+            let accumulate_vm = |summary: &mut ScopeCostSummary| {
+                summary.vm_count += 1;
+                bump_state_count(&mut summary.by_state, vm.state);
+                summary.runtime_secs = summary.runtime_secs.saturating_add(runtime_secs);
+                summary.vcpu_hours += vcpu_hours;
+                summary.mem_gib_hours += mem_gib_hours;
+                summary.exec_duration_ms = summary.exec_duration_ms.saturating_add(exec_ms);
+                summary.disk_actual_bytes = summary.disk_actual_bytes.saturating_add(disk_actual);
+                summary.disk_apparent_bytes = summary.disk_apparent_bytes.saturating_add(disk_apparent);
+                summary.mem_snapshot_bytes = summary.mem_snapshot_bytes.saturating_add(mem_snap);
+            };
+
+            accumulate_vm(
+                by_project
+                    .entry(vm.project_id.clone())
+                    .or_insert_with(|| ScopeCostSummary {
+                        scope_id: vm.project_id.clone(),
+                        ..Default::default()
+                    }),
+            );
+            accumulate_vm(
+                by_owner
+                    .entry(owner_key.clone())
+                    .or_insert_with(|| ScopeCostSummary {
+                        scope_id: owner_key,
+                        ..Default::default()
+                    }),
+            );
+            accumulate_vm(
+                by_token
+                    .entry(token_key.clone())
+                    .or_insert_with(|| ScopeCostSummary {
+                        scope_id: token_key,
+                        label: token_lbl,
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        for r in cache_rows {
+            let obj = row_to_cache_object(r);
+            if let Some(pf) = project_filter {
+                if obj.project_id.as_deref() != Some(pf) {
+                    continue;
+                }
+            }
+            if let Some(of) = owner_filter {
+                if obj.owner.as_deref() != Some(of) {
+                    continue;
+                }
+            }
+            if let Some(tf) = token_filter {
+                if obj.token_id.as_deref() != Some(tf) {
+                    continue;
+                }
+            }
+
+            report.totals.cache_bytes = report.totals.cache_bytes.saturating_add(obj.size_bytes);
+            report.totals.cache_objects = report.totals.cache_objects.saturating_add(1);
+
+            let proj_key = obj
+                .project_id
+                .clone()
+                .unwrap_or_else(|| "_unassigned".to_string());
+            let owner_key = obj.owner.clone().unwrap_or_else(|| "_unassigned".to_string());
+            let token_key = obj.token_id.clone().unwrap_or_else(|| "_admin".to_string());
+            let token_lbl = obj
+                .token_id
+                .as_ref()
+                .and_then(|tid| token_labels.get(tid).cloned())
+                .or_else(|| Some("admin".to_string()));
+
+            let p_entry = by_project.entry(proj_key.clone()).or_insert_with(|| ScopeCostSummary {
+                scope_id: proj_key,
+                ..Default::default()
+            });
+            p_entry.cache_bytes = p_entry.cache_bytes.saturating_add(obj.size_bytes);
+            p_entry.cache_objects = p_entry.cache_objects.saturating_add(1);
+
+            let o_entry = by_owner.entry(owner_key.clone()).or_insert_with(|| ScopeCostSummary {
+                scope_id: owner_key,
+                ..Default::default()
+            });
+            o_entry.cache_bytes = o_entry.cache_bytes.saturating_add(obj.size_bytes);
+            o_entry.cache_objects = o_entry.cache_objects.saturating_add(1);
+
+            let t_entry = by_token.entry(token_key.clone()).or_insert_with(|| ScopeCostSummary {
+                scope_id: token_key,
+                label: token_lbl,
+                ..Default::default()
+            });
+            t_entry.cache_bytes = t_entry.cache_bytes.saturating_add(obj.size_bytes);
+            t_entry.cache_objects = t_entry.cache_objects.saturating_add(1);
+        }
+
+        let attach_quota = |summary: &mut ScopeCostSummary, scope_type: QuotaScopeType| {
+            if let Some(q) = quota_map.get(&(scope_type, summary.scope_id.clone())) {
+                let mut exceeded = Vec::new();
+                if let Some(lim) = q.max_vms {
+                    if (summary.vm_count as i64) > lim {
+                        exceeded.push("max_vms".to_string());
+                    }
+                }
+                if let Some(lim) = q.max_running_vms {
+                    if (summary.by_state.running as i64) > lim {
+                        exceeded.push("max_running_vms".to_string());
+                    }
+                }
+                if let Some(lim) = q.max_disk_bytes {
+                    if (summary.disk_actual_bytes as i64) > lim {
+                        exceeded.push("max_disk_bytes".to_string());
+                    }
+                }
+                if let Some(lim) = q.max_runtime_secs {
+                    if summary.runtime_secs > lim {
+                        exceeded.push("max_runtime_secs".to_string());
+                    }
+                }
+                if let Some(lim) = q.max_cache_bytes {
+                    if (summary.cache_bytes as i64) > lim {
+                        exceeded.push("max_cache_bytes".to_string());
+                    }
+                }
+                summary.quota = Some(q.clone());
+                summary.quota_exceeded = exceeded;
+            }
+        };
+
+        for s in by_project.values_mut() {
+            attach_quota(s, QuotaScopeType::Project);
+        }
+        for s in by_owner.values_mut() {
+            attach_quota(s, QuotaScopeType::Owner);
+        }
+        for s in by_token.values_mut() {
+            attach_quota(s, QuotaScopeType::Token);
+        }
+
+        report.by_project = by_project.into_values().collect();
+        report.by_owner = by_owner.into_values().collect();
+        report.by_token = by_token.into_values().collect();
+        Ok(report)
+    }
+}
+
+fn bump_state_count(counts: &mut VmStateCounts, state: VmState) {
+    match state {
+        VmState::Running => counts.running += 1,
+        VmState::Paused => counts.paused += 1,
+        VmState::Stopped => counts.stopped += 1,
+        VmState::Archived => counts.archived += 1,
+        VmState::Deleted => counts.deleted += 1,
+        VmState::Error => counts.error += 1,
+        VmState::Creating => counts.creating += 1,
+    }
+}
+
+fn file_disk_usage_bytes(path: &Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0);
+    }
+    let apparent = meta.len();
+    #[cfg(unix)]
+    let actual = {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let actual = apparent;
+    (apparent, actual)
+}
+
+fn file_actual_bytes(path: &Path) -> u64 {
+    file_disk_usage_bytes(path).1
+}
+
+fn dir_size_bytes_local(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes_local(&p));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn row_to_cache_namespace(r: sqlx::sqlite::SqliteRow) -> CacheNamespaceRecord {
+    let fallback_raw: String = r
+        .try_get("fallback_prefixes_json")
+        .unwrap_or_else(|_| "[]".into());
+    let writable_i: i64 = r.get("writable");
+    let allow_prot_i: i64 = r.get("allow_protected_write");
+    let max_b: Option<i64> = r.get("max_bytes");
+    CacheNamespaceRecord {
+        id: r.get("id"),
+        project_id: r.get("project_id"),
+        branch: r.get("branch"),
+        prefix: r.get("prefix"),
+        vm_id: r.get("vm_id"),
+        owner: r.get("owner"),
+        token_id: r.get("token_id"),
+        access_key: r.get("access_key"),
+        secret_key: r.get("secret_key"),
+        writable: writable_i != 0,
+        allow_protected_write: allow_prot_i != 0,
+        fallback_prefixes: serde_json::from_str(&fallback_raw).unwrap_or_default(),
+        max_bytes: max_b.map(|v| v.max(0) as u64),
+        revoked_at: r.get::<Option<String>, _>("revoked_at").map(parse_ts),
+        created_at: parse_ts(r.get("created_at")),
+    }
+}
+
+fn row_to_cache_object(r: sqlx::sqlite::SqliteRow) -> CacheObjectRecord {
+    let prot_i: i64 = r.get("protected");
+    let size_i: i64 = r.get("size_bytes");
+    CacheObjectRecord {
+        object_key: r.get("object_key"),
+        bucket: r.get("bucket"),
+        namespace_id: r.get("namespace_id"),
+        project_id: r.get("project_id"),
+        branch: r.get("branch"),
+        owner: r.get("owner"),
+        token_id: r.get("token_id"),
+        size_bytes: size_i.max(0) as u64,
+        protected: prot_i != 0,
+        last_accessed_at: parse_ts(r.get("last_accessed_at")),
+        created_at: parse_ts(r.get("created_at")),
+    }
+}
+
+fn row_to_quota(r: sqlx::sqlite::SqliteRow) -> Option<QuotaRecord> {
+    let st_raw: String = r.get("scope_type");
+    let scope_type = QuotaScopeType::from_db(&st_raw)?;
+    Some(QuotaRecord {
+        scope_type,
+        scope_id: r.get("scope_id"),
+        max_vms: r.get("max_vms"),
+        max_running_vms: r.get("max_running_vms"),
+        max_disk_bytes: r.get("max_disk_bytes"),
+        max_runtime_secs: r.get("max_runtime_secs"),
+        max_cache_bytes: r.get("max_cache_bytes"),
+        updated_at: parse_ts(r.get("updated_at")),
+    })
 }
 
 fn row_to_repo_template(r: sqlx::sqlite::SqliteRow) -> RepoTemplateRecord {
@@ -1253,6 +2399,7 @@ fn parse_ts(raw: String) -> DateTime<Utc> {
 
 fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
     let labels_raw: String = r.try_get("labels_json").unwrap_or_else(|_| "{}".into());
+    let ttl_prot_i: i64 = r.try_get("ttl_protected").unwrap_or(0);
     VmRecord {
         id: r.get("id"),
         name: r.get("name"),
@@ -1263,10 +2410,19 @@ fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
         vcpus: r.get::<i64, _>("vcpus") as u32,
         mem_mib: r.get::<i64, _>("mem_mib") as u32,
         volume_path: r.get("volume_path"),
+        image: r.try_get("image").ok().flatten(),
         owner: r.try_get("owner").ok().flatten(),
         labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
         created_by: r.try_get("created_by").ok().flatten(),
         token_id: r.try_get("token_id").ok().flatten(),
+        accumulated_runtime_secs: r.try_get("accumulated_runtime_secs").unwrap_or(0),
+        stopped_ttl_secs: r.try_get("stopped_ttl_secs").ok().flatten(),
+        archived_at: r
+            .try_get::<Option<String>, _>("archived_at")
+            .ok()
+            .flatten()
+            .map(parse_ts),
+        ttl_protected: ttl_prot_i != 0,
         last_active_at: parse_ts(r.get("last_active_at")),
         last_started_at: parse_ts(r.get("last_started_at")),
         created_at: parse_ts(r.get("created_at")),
@@ -1344,5 +2500,245 @@ mod tests {
         assert_eq!(c4.value, 300);
         let c5 = store.set_project_counter("demo", "R", 10, true).await.unwrap();
         assert_eq!(c5.value, 10);
+    }
+
+    #[tokio::test]
+    async fn runtime_accumulation_archive_and_safe_ttl_candidates() {
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        let now = Utc::now();
+        let old_started = now - ChronoDuration::seconds(120);
+        let old_active = now - ChronoDuration::seconds(600);
+
+        let legacy_stopped = VmRecord {
+            id: "vm-legacy".into(),
+            name: "vm-legacy".into(),
+            project_id: "proj-a".into(),
+            branch: "main".into(),
+            state: VmState::Stopped,
+            fork_of: None,
+            vcpus: 2,
+            mem_mib: 2048,
+            volume_path: Some("/tmp/nonexistent-legacy.img".into()),
+            image: None,
+            owner: Some("alice".into()),
+            labels: Default::default(),
+            created_by: None,
+            token_id: None,
+            accumulated_runtime_secs: 0,
+            stopped_ttl_secs: None,
+            archived_at: None,
+            ttl_protected: false,
+            last_active_at: old_active,
+            last_started_at: old_started,
+            created_at: now - ChronoDuration::days(1),
+        };
+        store.insert_vm(&legacy_stopped).await.unwrap();
+
+        let running_vm = VmRecord {
+            id: "vm-run".into(),
+            name: "vm-run".into(),
+            project_id: "proj-a".into(),
+            branch: "feat/x".into(),
+            state: VmState::Running,
+            fork_of: None,
+            vcpus: 4,
+            mem_mib: 4096,
+            volume_path: None,
+            image: Some("android-build-v1".into()),
+            owner: Some("alice".into()),
+            labels: Default::default(),
+            created_by: None,
+            token_id: Some("tok-1".into()),
+            accumulated_runtime_secs: 10,
+            stopped_ttl_secs: Some(300),
+            archived_at: None,
+            ttl_protected: false,
+            last_active_at: old_active,
+            last_started_at: old_started,
+            created_at: now,
+        };
+        store.insert_vm(&running_vm).await.unwrap();
+
+        // Running -> Paused accumulates ~120s
+        store.update_vm_state("vm-run", VmState::Paused, false).await.unwrap();
+        let paused = store.get_vm("vm-run").await.unwrap().unwrap();
+        assert_eq!(paused.state, VmState::Paused);
+        assert!(paused.accumulated_runtime_secs >= 125, "got {}", paused.accumulated_runtime_secs);
+        assert_eq!(paused.image.as_deref(), Some("android-build-v1"));
+
+        // Backdate last_active_at to simulate stopped VM past TTL
+        sqlx::query("UPDATE vms SET state = 'stopped', last_active_at = ?1 WHERE id = 'vm-run'")
+            .bind(old_active.to_rfc3339())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        // With global_ttl_secs = 0 ("off"), ONLY vm-run (opt-in stopped_ttl_secs=300) is selected;
+        // vm-legacy (stopped_ttl_secs = NULL) is untouched!
+        let cands = store.list_ttl_candidates(Utc::now(), 0, None).await.unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, "vm-run");
+
+        // Protecting vm-run shields it
+        store.set_vm_ttl("vm-run", Some(300), true).await.unwrap();
+        sqlx::query("UPDATE vms SET last_active_at = ?1 WHERE id = 'vm-run'")
+            .bind(old_active.to_rfc3339())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.list_ttl_candidates(Utc::now(), 0, None).await.unwrap().is_empty());
+
+        // Archive vm-legacy transitions Stopped -> Archived and clears volume_path
+        assert!(store.archive_vm("vm-legacy").await.unwrap());
+        let arch = store.get_vm("vm-legacy").await.unwrap().unwrap();
+        assert_eq!(arch.state, VmState::Archived);
+        assert!(arch.volume_path.is_none());
+        assert!(arch.archived_at.is_some());
+        assert!(!store.archive_vm("vm-legacy").await.unwrap());
+
+        // Running -> Stopped and Running -> Deleted accumulate elapsed runtime_secs
+        let vm_stop = VmRecord {
+            id: "vm-stop-acc".into(),
+            name: "vm-stop-acc".into(),
+            project_id: "proj-a".into(),
+            branch: "main".into(),
+            state: VmState::Running,
+            fork_of: None,
+            vcpus: 2,
+            mem_mib: 1024,
+            volume_path: None,
+            image: None,
+            owner: Some("alice".into()),
+            labels: Default::default(),
+            created_by: None,
+            token_id: None,
+            accumulated_runtime_secs: 20,
+            stopped_ttl_secs: None,
+            archived_at: None,
+            ttl_protected: false,
+            last_active_at: now,
+            last_started_at: now - ChronoDuration::seconds(50),
+            created_at: now,
+        };
+        store.insert_vm(&vm_stop).await.unwrap();
+        store.update_vm_state("vm-stop-acc", VmState::Stopped, false).await.unwrap();
+        let stopped_rec = store.get_vm("vm-stop-acc").await.unwrap().unwrap();
+        assert_eq!(stopped_rec.state, VmState::Stopped);
+        assert!(stopped_rec.accumulated_runtime_secs >= 68, "got {}", stopped_rec.accumulated_runtime_secs);
+
+        let vm_del = VmRecord {
+            id: "vm-del-acc".into(),
+            name: "vm-del-acc".into(),
+            last_started_at: now - ChronoDuration::seconds(40),
+            ..vm_stop
+        };
+        store.insert_vm(&vm_del).await.unwrap();
+        store.soft_delete_vm("vm-del-acc").await.unwrap();
+        let all_incl = store.list_all_vms(true).await.unwrap();
+        let del_rec = all_incl.into_iter().find(|v| v.id == "vm-del-acc").unwrap();
+        assert_eq!(del_rec.state, VmState::Deleted);
+        assert!(del_rec.accumulated_runtime_secs >= 58, "got {}", del_rec.accumulated_runtime_secs);
+    }
+
+    #[tokio::test]
+    async fn cache_namespaces_lru_quotas_and_cost_report() {
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        let now = Utc::now();
+
+        let ns = CacheNamespaceRecord {
+            id: "ns-1".into(),
+            project_id: "proj-a".into(),
+            branch: "feat/x".into(),
+            prefix: "projects/proj-a/branches/feat-x/".into(),
+            vm_id: Some("vm-1".into()),
+            owner: Some("alice".into()),
+            token_id: Some("tok-1".into()),
+            access_key: "bxc_test1".into(),
+            secret_key: "sec_test1".into(),
+            writable: true,
+            allow_protected_write: false,
+            fallback_prefixes: vec!["medivhc-nexus-next/".into()],
+            max_bytes: Some(1000),
+            revoked_at: None,
+            created_at: now,
+        };
+        store.insert_cache_namespace(&ns).await.unwrap();
+        assert!(store.find_active_cache_namespace_by_access_key("bxc_test1").await.unwrap().is_some());
+
+        // Insert protected + 2 evictable objects; touch oldest to make second-oldest LRU
+        store.upsert_cache_object(&CacheObjectRecord {
+            object_key: "medivhc-nexus-next/keep".into(),
+            bucket: "boxd-sccache".into(),
+            namespace_id: None,
+            project_id: Some("medivhc-nexus-next".into()),
+            branch: Some("main".into()),
+            owner: None,
+            token_id: None,
+            size_bytes: 500,
+            protected: true,
+            last_accessed_at: now - ChronoDuration::hours(10),
+            created_at: now - ChronoDuration::hours(10),
+        }).await.unwrap();
+
+        store.upsert_cache_object(&CacheObjectRecord {
+            object_key: "projects/proj-a/branches/feat-x/obj1".into(),
+            bucket: "boxd-sccache".into(),
+            namespace_id: Some("ns-1".into()),
+            project_id: Some("proj-a".into()),
+            branch: Some("feat/x".into()),
+            owner: Some("alice".into()),
+            token_id: Some("tok-1".into()),
+            size_bytes: 300,
+            protected: false,
+            last_accessed_at: now - ChronoDuration::minutes(20),
+            created_at: now - ChronoDuration::minutes(20),
+        }).await.unwrap();
+
+        store.upsert_cache_object(&CacheObjectRecord {
+            object_key: "projects/proj-a/branches/feat-x/obj2".into(),
+            bucket: "boxd-sccache".into(),
+            namespace_id: Some("ns-1".into()),
+            project_id: Some("proj-a".into()),
+            branch: Some("feat/x".into()),
+            owner: Some("alice".into()),
+            token_id: Some("tok-1".into()),
+            size_bytes: 400,
+            protected: false,
+            last_accessed_at: now - ChronoDuration::minutes(10),
+            created_at: now - ChronoDuration::minutes(10),
+        }).await.unwrap();
+
+        // Touch obj1 so obj2 becomes the LRU candidate
+        store.touch_cache_object_access("projects/proj-a/branches/feat-x/obj1", now).await.unwrap();
+
+        let lru = store.list_lru_evictable_cache_objects(None, false, 10).await.unwrap();
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru[0].object_key, "projects/proj-a/branches/feat-x/obj2");
+        assert_eq!(lru[1].object_key, "projects/proj-a/branches/feat-x/obj1");
+
+        let stats = store.cache_stats().await.unwrap();
+        assert_eq!(stats.total_bytes, 1200);
+        assert_eq!(stats.protected_bytes, 500);
+        assert_eq!(stats.evictable_bytes, 700);
+
+        // Quota + Cost report
+        store.upsert_quota(&QuotaRecord {
+            scope_type: QuotaScopeType::Project,
+            scope_id: "proj-a".into(),
+            max_vms: Some(1),
+            max_running_vms: Some(1),
+            max_disk_bytes: None,
+            max_runtime_secs: None,
+            max_cache_bytes: Some(500),
+            updated_at: now,
+        }).await.unwrap();
+
+        let report = store.build_cost_report(None, None, None, None, false).await.unwrap();
+        let proj_a = report.by_project.iter().find(|p| p.scope_id == "proj-a").unwrap();
+        assert_eq!(proj_a.cache_bytes, 700);
+        assert!(proj_a.quota_exceeded.contains(&"max_cache_bytes".to_string()));
+
+        assert_eq!(store.revoke_cache_namespaces_for_vm("vm-1").await.unwrap(), 1);
+        assert!(store.find_active_cache_namespace_by_access_key("bxc_test1").await.unwrap().is_none());
     }
 }

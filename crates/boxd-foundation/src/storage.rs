@@ -337,3 +337,87 @@ impl CoWBackend for LocalCopyMockBackend {
         Ok(())
     }
 }
+
+/// Returns `(apparent_bytes, actual_bytes)` for a file (following symlinks).
+/// On Unix, `actual_bytes` is `st_blocks * 512`. Note: on btrfs with reflinks,
+/// `st_blocks * 512` reflects allocated blocks per file (shared extents are counted per volume).
+pub fn file_disk_usage(path: &Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0);
+    }
+    let apparent = meta.len();
+    #[cfg(unix)]
+    let actual = {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let actual = apparent;
+    (apparent, actual)
+}
+
+/// Returns apparent file size (`len()`) or `0` if missing/non-file.
+pub fn file_apparent_bytes(path: &Path) -> u64 {
+    file_disk_usage(path).0
+}
+
+/// Returns physical allocated disk size (`st_blocks * 512` on Unix) or `0` if missing/non-file.
+pub fn file_actual_bytes(path: &Path) -> u64 {
+    file_disk_usage(path).1
+}
+
+/// Recursively computes the sum of file `len()` bytes under `dir` (0 if missing or unreadable).
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn disk_usage_and_dir_size_helpers_work() {
+        let base = std::env::temp_dir().join(format!("boxd-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+
+        let f1 = base.join("a.img");
+        {
+            let mut file = std::fs::File::create(&f1).unwrap();
+            file.write_all(&vec![0xabu8; 8192]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let (app, act) = file_disk_usage(&f1);
+        assert_eq!(app, 8192);
+        assert!(act >= 8192);
+        assert_eq!(file_apparent_bytes(&f1), 8192);
+        assert_eq!(file_actual_bytes(&f1), act);
+
+        let f2 = base.join("sub/b.bin");
+        std::fs::write(&f2, b"hello").unwrap();
+        assert_eq!(dir_size_bytes(&base), 8192 + 5);
+        assert_eq!(dir_size_bytes(&base.join("nonexistent")), 0);
+        assert_eq!(file_disk_usage(&base.join("nonexistent")), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

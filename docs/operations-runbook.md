@@ -14,7 +14,8 @@
 | 4 | **L1** | 格式化 `/dev/vdb` 为 `btrfs` 并挂载至 `/var/lib/boxd/storage` | `df -h /var/lib/boxd/storage` 可见 120G `btrfs` |
 | 5 | **L1** | `bash scripts/l1-setup-l2-net.sh` + 启用 `deploy/boxd-l2-net.service` | 建立 `br-boxd-l2` (`172.16.0.1/24`)、隔离防火墙与 NAT masquerade |
 | 6 | **L1** | `bash scripts/l1-build-guest-rootfs.sh`（极简 smoke 镜像） | 生成 `128M boxd-guest-rootfs.ext4` |
-| 7 | **L1** | `bash scripts/l1-build-dev-full.sh` → `l1-install-rust-in-devfull.sh` → `l1-extend-devfull.sh` | 生成 `2.4G dev-full-v1.ext4`（含 Rust/wasm32/clang/mold/sccache/sshd/node/pnpm + 阿里 DNS） |
+| 7 | **L1** | `bash scripts/l1-build-dev-full.sh` → `l1-install-rust-in-devfull.sh` → `l1-extend-devfull.sh` | 生成 `dev-full-v1.ext4`（含 Rust/wasm32/clang/mold/sccache/sshd/node22/playwright + 阿里 DNS） |
+| 7b | **L1** | `bash scripts/l1-build-android-image.sh` | 基于 `dev-full-v1.ext4` 生成 `android-build-v1.ext4`（存 `/var/lib/boxd/storage/images/` 并软链至 `/var/lib/boxd/images/`），含 JDK 17 + Android SDK/NDK r27 + Rust Android targets + `cargo-ndk` |
 | 8 | **L1** | 运行 `python3 scripts/p0-task3-rustfs-iam-test.py` | 初始化 `boxd-sccache` 只读桶策略（缺失 `404` / 投毒 `403`） |
 | 9 | **L0→L1** | `cargo build --release -p boxd-server -p boxd-guest` 并部署至 `/usr/local/bin/` | 安装并启用 `deploy/rustfs.service`、`deploy/boxd-server.service` |
 | 10 | **L1** | 配置 `nexus` 入网并发布 `boxd-api` (`:7420`) 与 `boxd-ssh` (`:2222`) | `nexus ls boxd-l1` 可见双服务且健康检查可用 |
@@ -25,7 +26,7 @@
 | :--- | :--- | :--- | :--- |
 | `boxd-l2-net.service` | system | `br-boxd-l2` (`172.16.0.1/24`) | [../deploy/boxd-l2-net.service](../deploy/boxd-l2-net.service) |
 | `rustfs.service` | system | `172.16.0.1:9000` | `/etc/boxd/rustfs.env`（`RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`） |
-| `boxd-server.service` | system | `127.0.0.1:7420`、`172.16.0.1:7421`、`127.0.0.1:2222` | `/etc/boxd/boxd.env`（`BOXD_API_TOKEN` 等） |
+| `boxd-server.service` | system | `127.0.0.1:7420`、`172.16.0.1:7421`、`172.16.0.1:9002`、`127.0.0.1:2222` | `/etc/boxd/boxd.env` 与 `/etc/boxd/rustfs.env`（仅存 L1 本地，`0600`） |
 | `nexus.service` | user（linger） | P2P / 中继 | `~/.local/share/nexus`（或对应 state 目录） |
 
 常用巡检命令：
@@ -66,11 +67,11 @@ ssh boxd@192.168.133.10 '
 '
 ```
 
-## 4. 维护 `dev-full-v1.ext4` 工具链镜像
+## 4. 维护工具链镜像（`dev-full-v1.ext4` / `android-build-v1.ext4`）与 L1 资源边界（#8）
 
-每次通过 `chroot` 修改 `dev-full-v1.ext4`（例如升级 Node 22、安装 `cargo-nextest` 或 NDK）时，**务必遵守两条铁律**：
+每次通过 `chroot` 修改根镜像（例如升级 Node 22、安装 `cargo-nextest` 或重建 `android-build-v1.ext4`）时，**务必遵守两条铁律**：
 
-1. **先确认无运行中依赖该镜像的 L2 VM**（`GET /v1/stats` 中 `active_microvms == 0`）。
+1. **先确认无运行中依赖该镜像的 L2 VM**（`GET /v1/stats` 中 `active_microvms == 0`；`l1-build-android-image.sh` 基于只读源做稀疏副本，不改写运行中的 `dev-full-v1.ext4`）。
 2. **卸载前强制恢复 `/etc/resolv.conf` 为阿里/腾讯公共 DNS**：否则若脚本曾拷贝 L1 的 `/etc/resolv.conf`，会残留 `nameserver 127.0.0.53`（systemd-resolved stub），导致所有新启动 L2 无法解析任何域名！
    ```bash
    sudo tee "$MNT/etc/resolv.conf" >/dev/null <<'DNS'
@@ -78,6 +79,17 @@ ssh boxd@192.168.133.10 '
    nameserver 119.29.29.29
    DNS
    ```
+
+### 4.1 `android-build-v1.ext4` 存放位置与资源边界（7.8 GiB vs 10–12 GiB 扩容）
+
+- **磁盘位置**：因 `boxd-l1` `/` 分区仅 ~`18–19G` 可用而 `/var/lib/boxd/storage`（btrfs）有 `104G` 可用，`l1-build-android-image.sh` 将镜像实体置于 `/var/lib/boxd/storage/images/android-build-v1.ext4`（约 `+2–4 GB` 物理增量），并建立符号链接 `/var/lib/boxd/images/android-build-v1.ext4`。`GET /v1/images` 与 `FirecrackerManager::resolve_rootfs_path` 通过 `stat` 跟随符号链接，可通过 `POST /v1/vms` 的 `image: "android-build-v1"` 或 `boxd create --image android-build-v1` 选择。
+- **7.8 GiB 当前 L1 安全边界**：在 `BOXD_MAX_RUNNING_MEM_MIB=6144`、`BOXD_MAX_RUNNING_VMS=4` 配置下，Android 构建机建议 **单台并发**，内存 `mem_mib = 3072..=4096`（配合开机自动启用的 4G `/data/.boxd-swapfile`，以及 `GRADLE_OPTS="-Xmx1536m -Dorg.gradle.workers.max=2"`、`CARGO_BUILD_JOBS=2`）。并发拉起第 2 台 `4096 MiB` VM 会被 `ensure_memory_capacity` 自动驱逐或拦截。
+- **10–12 GiB L1 扩容建议**：若将 L1 内存扩容至 `10–12 GiB` 并将 `BOXD_MAX_RUNNING_MEM_MIB` 调整为 `8192–10240`，即可稳定并发 **2 台 `4096 MiB` Android/Rust 构建 VM**（或 1 台 `6144 MiB` 完整 Gradle+NDK VM + 1 台 `2048–4096 MiB` Rust VM）而不触发宿主 swap 抖动。
+
+## 4.2 `boxd-sccache-proxy` 与安全 TTL 运维（#9 / #10）
+
+- **可写 `sccache` 代理（`:9002`）**：`deploy/boxd-server.service` 通过 `EnvironmentFile=-/etc/boxd/rustfs.env` 读取上游 `rustfs` 凭据并监听 `BOXD_SCCACHE_PROXY_BIND=172.16.0.1:9002`（需运行最新版 `scripts/l1-setup-l2-net.sh` 放行 `9002` 端口）；原 `172.16.0.1:9000` 保持匿名只读策略不变。首次接入或存量同步可执行 `boxd cache sync`（`POST /v1/cache/sync`）；日常水位和演练淘汰使用 `boxd cache stats` 与 `boxd cache evict --dry-run`。
+- **成本统计与安全 TTL**：`BOXD_STOPPED_TTL_MODE` 默认为 **`off`**（`BOXD_STOPPED_TTL_SECS=0`），后台 60s 巡检**不会修改或删除现网既有 `stopped_ttl_secs=NULL` 的存量 VM**；仅显式配置了单机 `stopped_ttl_secs > 0`（且 `ttl_protected=false`、无有效租约）的 VM 才会到期归档。查看资源占用与按项目/owner/token 配额控制请使用 `boxd costs` 与 `boxd quota ...`；注意 `btrfs` reflink 克隆卷的 `disk_actual_bytes`（`st_blocks * 512`）会按文件分别统计共享 extent。
 
 ## 5. Nexus 服务发布与 `anchor` 单向受限 ACL 清单
 

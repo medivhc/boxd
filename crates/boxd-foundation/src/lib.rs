@@ -4,5 +4,6 @@ pub mod firecracker;
 pub mod guest_client;
 pub mod net;
 pub mod runtime;
+pub mod sccache;
 pub mod storage;
 pub mod vsock;

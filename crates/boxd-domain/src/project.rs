@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -45,6 +46,8 @@ pub struct RuntimeSpec {
     pub default_mem_mib: u32,
     #[serde(default = "default_true")]
     pub isolated_network_namespace: bool,
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 fn default_vcpus() -> u32 {
@@ -65,6 +68,7 @@ impl Default for RuntimeSpec {
             default_vcpus: default_vcpus(),
             default_mem_mib: default_mem_mib(),
             isolated_network_namespace: true,
+            image: None,
         }
     }
 }
@@ -99,6 +103,66 @@ pub struct VerifySpec {
     pub lint_cmd: Option<String>,
     pub selective_plan_cmd: Option<String>,
     pub test_cmd: Option<String>,
+}
+
+/// Scoped `sccache` namespace grant bound to a project/branch (and optionally a VM/owner/token).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheNamespaceRecord {
+    pub id: String,
+    pub project_id: String,
+    pub branch: String,
+    pub prefix: String,
+    pub vm_id: Option<String>,
+    pub owner: Option<String>,
+    pub token_id: Option<String>,
+    pub access_key: String,
+    /// Server-side HMAC secret used for AWS SigV4 verification; never serialized in listings.
+    #[serde(skip_serializing)]
+    pub secret_key: String,
+    pub writable: bool,
+    pub allow_protected_write: bool,
+    #[serde(default)]
+    pub fallback_prefixes: Vec<String>,
+    pub max_bytes: Option<u64>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Tracked S3 object metadata for LRU cache eviction & per-scope cache accounting (#9/#10).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheObjectRecord {
+    pub object_key: String,
+    pub bucket: String,
+    pub namespace_id: Option<String>,
+    pub project_id: Option<String>,
+    pub branch: Option<String>,
+    pub owner: Option<String>,
+    pub token_id: Option<String>,
+    pub size_bytes: u64,
+    pub protected: bool,
+    pub last_accessed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheScopeStats {
+    pub scope: String,
+    pub total_bytes: u64,
+    pub object_count: u64,
+    pub protected_bytes: u64,
+    pub evictable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub total_bytes: u64,
+    pub object_count: u64,
+    pub protected_bytes: u64,
+    pub evictable_bytes: u64,
+    pub by_project: Vec<CacheScopeStats>,
+    pub by_namespace: Vec<CacheScopeStats>,
+    pub by_owner: Vec<CacheScopeStats>,
+    pub by_token: Vec<CacheScopeStats>,
 }
 
 impl ProjectSpec {
@@ -163,6 +227,9 @@ repo_url = "https://github.com/medivhc/nexus-next"
 default_branch = "main"
 workdir = "/data/workspace"
 
+[runtime]
+image = "android-build-v1"
+
 [fingerprint]
 lockfiles = ["Cargo.lock", "rust-toolchain.toml"]
 
@@ -172,6 +239,7 @@ cmd = "cargo clippy --all-targets"
 "#;
         let spec = ProjectSpec::from_toml_str(toml).unwrap();
         assert_eq!(spec.project.id, "medivhc-nexus-next");
+        assert_eq!(spec.runtime.image.as_deref(), Some("android-build-v1"));
         assert_eq!(spec.warmup.steps.len(), 1);
     }
 

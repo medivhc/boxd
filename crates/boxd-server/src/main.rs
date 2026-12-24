@@ -1,4 +1,5 @@
 mod proxy;
+mod sccache_proxy;
 mod ssh_gateway;
 
 use std::net::SocketAddr;
@@ -6,7 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use boxd_api::{AppState, build_router};
+use boxd_api::{
+    AppState, build_router,
+    cache_routes::{CacheProxyMetrics, S3Client, S3ProxyConfig, sync_s3_inventory},
+    cost_ttl_routes::{TtlSweepParams, run_ttl_sweep},
+};
 use boxd_domain::scheduler::{BuildSemaphore, SchedulerPolicy};
 use boxd_foundation::cred_proxy::CredentialProxy;
 use boxd_foundation::runtime::{FirecrackerManager, FirecrackerPaths};
@@ -60,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(v) = std::env::var("BOXD_ROOTFS_PATH") {
                 paths.rootfs_ext4 = PathBuf::from(v);
             }
+            paths.resolve_images_dir_from_env();
             if let Ok(v) = std::env::var("BOXD_RUNTIME_DIR") {
                 paths.runtime_dir = PathBuf::from(v);
             }
@@ -148,14 +154,123 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let policy = SchedulerPolicy::default();
+    let mut policy = SchedulerPolicy::default();
+    if let Ok(v) = std::env::var("BOXD_STOPPED_TTL_MODE") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            policy.stopped_ttl_mode = trimmed.to_string();
+        }
+    }
+    if let Some(secs) = std::env::var("BOXD_STOPPED_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+    {
+        policy.stopped_ttl_secs = secs;
+    }
+    if let Ok(v) = std::env::var("BOXD_TTL_GRACE_CUTOFF") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            policy.ttl_grace_cutoff = Some(
+                chrono::DateTime::parse_from_rfc3339(trimmed)
+                    .context("invalid BOXD_TTL_GRACE_CUTOFF (expected RFC3339 timestamp)")?
+                    .with_timezone(&chrono::Utc),
+            );
+        }
+    }
+
     let build_sem = BuildSemaphore::new(policy.max_concurrent_builds);
     let (events, _) = broadcast::channel(256);
+    let cred_proxy = CredentialProxy::new();
 
-    let reaper_store = store.clone();
+    // Optional Phase 2 host-side credential forwarding proxy listener (e.g. 172.16.0.1:7421).
+    if let Ok(bind_s) = std::env::var("BOXD_CRED_PROXY_BIND") {
+        if !bind_s.trim().is_empty() {
+            let addr: SocketAddr = bind_s.parse().context("invalid BOXD_CRED_PROXY_BIND")?;
+            let cp = cred_proxy.clone();
+            tokio::spawn(async move {
+                let app = proxy::build_cred_proxy_router(cp);
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        tracing::info!("boxd-cred-proxy listening on http://{addr}");
+                        let _ = axum::serve(listener, app).await;
+                    }
+                    Err(e) => tracing::error!("failed to bind boxd-cred-proxy on {addr}: {e}"),
+                }
+            });
+        }
+    }
+
+    let cache_config = S3ProxyConfig::from_env();
+    let s3_backend = S3Client::from_config(&cache_config).context("invalid BOXD_RUSTFS_ENDPOINT")?;
+    let cache_metrics = Arc::new(CacheProxyMetrics::default());
+
+    let app_state = AppState {
+        store: store.clone(),
+        storage: storage.clone(),
+        runtime: runtime.clone(),
+        cred_proxy,
+        policy: policy.clone(),
+        build_sem,
+        auth_token,
+        events: events.clone(),
+        cache_config: cache_config.clone(),
+        s3_backend: s3_backend.clone(),
+        cache_metrics: cache_metrics.clone(),
+    };
+
+    if let Some(ref bind_str) = cache_config.proxy_bind {
+        let addr: SocketAddr = bind_str
+            .parse()
+            .context("invalid BOXD_SCCACHE_PROXY_BIND")?;
+        let proxy_state = sccache_proxy::SccacheProxyState {
+            store: store.clone(),
+            s3: s3_backend.clone(),
+            config: cache_config.clone(),
+            metrics: cache_metrics.clone(),
+        };
+        tokio::spawn(async move {
+            let app = sccache_proxy::build_sccache_proxy_router(proxy_state);
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    tracing::info!("boxd-sccache-proxy listening on http://{addr}");
+                    let _ = axum::serve(listener, app).await;
+                }
+                Err(e) => tracing::error!("failed to bind boxd-sccache-proxy on {addr}: {e}"),
+            }
+        });
+
+        let sync_store = store.clone();
+        let sync_s3 = s3_backend.clone();
+        let sync_cfg = cache_config.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            for attempt in 1..=3 {
+                match sync_s3_inventory(&sync_store, &sync_s3, &sync_cfg).await {
+                    Ok(res) => {
+                        tracing::info!(
+                            bucket = %res.bucket,
+                            scanned_objects = res.scanned_objects,
+                            total_bytes = res.total_bytes,
+                            protected_bytes = res.protected_bytes,
+                            "initial rustfs inventory sync complete"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(attempt, error = %e, "startup rustfs inventory sync deferred");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    let reaper_state = app_state.clone();
+    let reaper_store = store;
     let reaper_rt = runtime.clone();
-    let reaper_policy = policy.clone();
-    let reaper_events = events.clone();
+    let reaper_policy = policy;
+    let reaper_events = events;
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         let mut warned_leases: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -262,39 +377,30 @@ async fn main() -> anyhow::Result<()> {
                     _ => {}
                 }
             }
+            // Safe Stopped-VM TTL sweep (#10):
+            // When BOXD_STOPPED_TTL_MODE=off (default), ONLY VMs with explicit per-VM opt-in
+            // `stopped_ttl_secs > 0` are processed; legacy VMs (stopped_ttl_secs=NULL) are untouched.
+            match run_ttl_sweep(
+                &reaper_state,
+                TtlSweepParams::background(&reaper_policy.stopped_ttl_mode, reaper_policy.stopped_ttl_secs),
+            )
+            .await
+            {
+                Ok(report) if !report.affected.is_empty() => {
+                    tracing::info!(
+                        action = %report.action,
+                        affected = ?report.affected,
+                        reclaimed_disk_bytes = report.reclaimed_disk_bytes,
+                        "background TTL sweep completed"
+                    );
+                }
+                Ok(_) => {}
+                Err((_, err_body)) => {
+                    tracing::warn!(error = %err_body, "background TTL sweep failed");
+                }
+            }
         }
     });
-
-    let cred_proxy = CredentialProxy::new();
-
-    // Optional Phase 2 host-side credential forwarding proxy listener (e.g. 172.16.0.1:7421).
-    if let Ok(bind_s) = std::env::var("BOXD_CRED_PROXY_BIND") {
-        if !bind_s.trim().is_empty() {
-            let addr: SocketAddr = bind_s.parse().context("invalid BOXD_CRED_PROXY_BIND")?;
-            let cp = cred_proxy.clone();
-            tokio::spawn(async move {
-                let app = proxy::build_cred_proxy_router(cp);
-                match tokio::net::TcpListener::bind(addr).await {
-                    Ok(listener) => {
-                        tracing::info!("boxd-cred-proxy listening on http://{addr}");
-                        let _ = axum::serve(listener, app).await;
-                    }
-                    Err(e) => tracing::error!("failed to bind boxd-cred-proxy on {addr}: {e}"),
-                }
-            });
-        }
-    }
-
-    let app_state = AppState {
-        store,
-        storage,
-        runtime: runtime.clone(),
-        cred_proxy,
-        policy,
-        build_sem,
-        auth_token,
-        events,
-    };
 
     // SSH listener (`BOXD_SSH_BIND_ADDR`, default `127.0.0.1:2222`).
     // Default mode `gateway`: `russh` username-routing bastion (`<vm_id>@host`, `<name>@host`, `root+<vm>@host`, `root@host`).

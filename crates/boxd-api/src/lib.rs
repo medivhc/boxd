@@ -1,3 +1,8 @@
+#![recursion_limit = "256"]
+
+pub mod cache_routes;
+pub mod cost_ttl_routes;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -19,7 +24,7 @@ use boxd_domain::{
 };
 use boxd_foundation::cred_proxy::{CredentialProxy, ProxyDecision};
 use boxd_foundation::guest_client::GuestExecRequest;
-use boxd_foundation::runtime::FirecrackerManager;
+use boxd_foundation::runtime::{FirecrackerManager, FirecrackerPaths};
 use boxd_foundation::storage::{CoWBackend, SnapshotHandle, VolumeHandle};
 use boxd_store::{
     ApiTokenRecord, BoxdStore, ExecTaskRecord, OperationRecord, SnapshotRecord, StoreError,
@@ -42,10 +47,36 @@ pub struct AppState {
     pub build_sem: BuildSemaphore,
     pub auth_token: String,
     pub events: broadcast::Sender<Value>,
+    pub cache_config: cache_routes::S3ProxyConfig,
+    pub s3_backend: cache_routes::S3Client,
+    pub cache_metrics: Arc<cache_routes::CacheProxyMetrics>,
 }
 
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/v1/images", get(list_images))
+        .route("/v1/cache/stats", get(cache_routes::get_cache_stats))
+        .route(
+            "/v1/cache/namespaces",
+            get(cache_routes::list_cache_namespaces).post(cache_routes::create_cache_namespace),
+        )
+        .route(
+            "/v1/cache/namespaces/:id",
+            delete(cache_routes::delete_cache_namespace),
+        )
+        .route("/v1/cache/evict", post(cache_routes::evict_cache))
+        .route("/v1/cache/sync", post(cache_routes::sync_cache))
+        .route("/v1/costs", get(cost_ttl_routes::get_costs))
+        .route(
+            "/v1/quotas",
+            get(cost_ttl_routes::list_quotas).put(cost_ttl_routes::upsert_quota),
+        )
+        .route(
+            "/v1/quotas/:scope_type/:scope_id",
+            delete(cost_ttl_routes::delete_quota),
+        )
+        .route("/v1/vms/:id/ttl", put(cost_ttl_routes::set_vm_ttl))
+        .route("/v1/admin/vms/ttl-sweep", post(cost_ttl_routes::admin_ttl_sweep))
         .route("/v1/tokens", get(list_api_tokens).post(create_api_token))
         .route("/v1/tokens/:id", delete(revoke_api_token))
         .route("/v1/projects", get(list_projects).post(upsert_project))
@@ -124,11 +155,11 @@ pub enum AuthPrincipal {
 }
 
 impl AuthPrincipal {
-    fn is_admin(&self) -> bool {
+    pub(crate) fn is_admin(&self) -> bool {
         matches!(self, Self::Admin)
     }
 
-    fn has_scope(&self, scope: &str) -> bool {
+    pub(crate) fn has_scope(&self, scope: &str) -> bool {
         match self {
             Self::Admin => true,
             Self::Scoped(tok) => tok
@@ -138,14 +169,14 @@ impl AuthPrincipal {
         }
     }
 
-    fn bound_owner(&self) -> Option<&str> {
+    pub(crate) fn bound_owner(&self) -> Option<&str> {
         match self {
             Self::Admin => None,
             Self::Scoped(tok) => tok.owner.as_deref(),
         }
     }
 
-    fn bound_project(&self) -> Option<&str> {
+    pub(crate) fn bound_project(&self) -> Option<&str> {
         match self {
             Self::Admin => None,
             Self::Scoped(tok) => tok.project_id.as_deref(),
@@ -177,7 +208,7 @@ impl AuthPrincipal {
     }
 }
 
-fn require_admin(principal: &AuthPrincipal) -> Result<(), (StatusCode, Value)> {
+pub(crate) fn require_admin(principal: &AuthPrincipal) -> Result<(), (StatusCode, Value)> {
     if principal.is_admin() {
         Ok(())
     } else {
@@ -188,7 +219,7 @@ fn require_admin(principal: &AuthPrincipal) -> Result<(), (StatusCode, Value)> {
     }
 }
 
-fn check_project_access(
+pub(crate) fn check_project_access(
     principal: &AuthPrincipal,
     project_id: &str,
     scope: &str,
@@ -210,7 +241,7 @@ fn check_project_access(
     Ok(())
 }
 
-fn extract_owner_header(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_owner_header(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-boxd-owner")
         .and_then(|v| v.to_str().ok())
@@ -226,7 +257,7 @@ fn extract_override_owner(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-async fn check_vm_access(
+pub(crate) async fn check_vm_access(
     state: &AppState,
     principal: &AuthPrincipal,
     headers: &HeaderMap,
@@ -550,7 +581,7 @@ fn request_hash(payload: &str) -> String {
     hex::encode(Sha256::digest(payload.as_bytes()))
 }
 
-fn emit_event(state: &AppState, kind: &str, data: Value) {
+pub(crate) fn emit_event(state: &AppState, kind: &str, data: Value) {
     // Persist per-VM timeline events whenever `data.vm_id` (or `data.vmId`) is present (v2.7).
     if let Some(vm_id) = data
         .get("vm_id")
@@ -880,6 +911,52 @@ async fn gc_storage_orphans(
     )
 }
 
+async fn list_images(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if !principal.has_scope("read") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "token missing read scope" })),
+        );
+    }
+    let (images_dir, default_path, images) = match state.runtime {
+        Some(ref rt) => (
+            rt.paths().images_dir.clone(),
+            rt.paths().rootfs_ext4.clone(),
+            rt.list_images(),
+        ),
+        None => {
+            let mut paths = FirecrackerPaths::default();
+            if let Ok(v) = std::env::var("BOXD_ROOTFS_PATH") {
+                if !v.trim().is_empty() {
+                    paths.rootfs_ext4 = PathBuf::from(v.trim());
+                }
+            }
+            paths.resolve_images_dir_from_env();
+            let dir = paths.images_dir.clone();
+            let def = paths.rootfs_ext4.clone();
+            let mgr = FirecrackerManager::new(paths);
+            (dir, def, mgr.list_images())
+        }
+    };
+    let default_name = default_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.strip_suffix(".ext4").unwrap_or(s).to_string())
+        .unwrap_or_else(|| "default".to_string());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "defaultImage": default_name,
+            "defaultImagePath": default_path.to_string_lossy(),
+            "imagesDir": images_dir.to_string_lossy(),
+            "images": images,
+        })),
+    )
+}
+
 async fn stats(State(state): State<AppState>) -> Json<Value> {
     let vms = state.store.list_vms().await.unwrap_or_default();
     let running = vms.iter().filter(|v| v.state == VmState::Running).count();
@@ -890,6 +967,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         .sum();
     let paused = vms.iter().filter(|v| v.state == VmState::Paused).count();
     let stopped = vms.iter().filter(|v| v.state == VmState::Stopped).count();
+    let archived = vms.iter().filter(|v| v.state == VmState::Archived).count();
     let has_rt = state.runtime.is_some();
     let (active_microvms, tap_avail, tap_cap, mem_snap_bytes, pinned_ssh_vm) = match state.runtime {
         Some(ref rt) => (
@@ -903,7 +981,7 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
     };
     let projects = state.store.list_projects().await.unwrap_or_default().len();
     Json(json!({
-        "vms": { "total": vms.len(), "running": running, "paused": paused, "stopped": stopped },
+        "vms": { "total": vms.len(), "running": running, "paused": paused, "stopped": stopped, "archived": archived },
         "active_microvms": active_microvms,
         "projects": projects,
         "build_slots_available": state.build_sem.available(),
@@ -976,7 +1054,7 @@ async fn unpause_vm_api(
     (StatusCode::OK, Json(json!({ "vmId": vm.id, "state": "running" })))
 }
 
-fn is_safe_segment(s: &str) -> bool {
+pub(crate) fn is_safe_segment(s: &str) -> bool {
     !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
 }
 
@@ -1531,7 +1609,7 @@ async fn warmup_repo_template(
                 let esc_repo = bg_repo.replace('\'', "'\\''");
                 let esc_ref = bg_ref.replace('\'', "'\\''");
                 let cmd = format!(
-                    "set -e; mkdir -p /data/workspace; rm -rf /data/workspace/.git; git clone --depth 1 --branch '{esc_ref}' '{esc_repo}' /data/workspace || (git init /data/workspace && cd /data/workspace && git remote add origin '{esc_repo}' && git fetch --depth 1 origin '{esc_ref}' && git checkout FETCH_HEAD); cd /data/workspace && git rev-parse HEAD && sync"
+                    "set -e; mkdir -p /data/workspace; rm -rf /data/workspace/.git; git clone --depth 1 --branch '{esc_ref}' '{esc_repo}' /data/workspace || (git init /data/workspace && cd /data/workspace && git remote add origin '{esc_repo}' && git fetch --depth 1 origin '{esc_ref}' && git checkout FETCH_HEAD); cd /data/workspace && git rev-parse HEAD && rm -f /data/.boxd-sccache.env && sync"
                 );
                 let out = rt.exec(&work_vm, &cmd).await;
                 if let Ok(ref resp) = out {
@@ -1543,6 +1621,7 @@ async fn warmup_repo_template(
                             .unwrap_or("")
                             .trim()
                             .to_string();
+                        let _ = rt.exec(&work_vm, "rm -f /data/.boxd-sccache.env && sync").await;
                         if let Some(client) = rt.client_for(&work_vm).await {
                             let _ = client.fsfreeze().await;
                         }
@@ -1663,11 +1742,15 @@ async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, 
 
             if let Some(ref rt) = bg_state.runtime {
                 let w_id = format!("warmup-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                rt.start_vm(
+                let rootfs = rt
+                    .resolve_rootfs_path(spec.runtime.image.as_deref())
+                    .map_err(|e| e.to_string())?;
+                rt.start_vm_with_rootfs(
                     &w_id,
                     &vol.path,
                     spec.runtime.default_vcpus,
                     spec.runtime.default_mem_mib,
+                    Some(&rootfs),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1694,9 +1777,9 @@ async fn warmup_project_impl(state: &AppState, id: &str) -> Result<(StatusCode, 
                         return Err(format!("warmup step '{}' exited {}: {}", step.name, resp.exit_code, resp.stderr));
                     }
                 }
-                // Flush dirty guest page cache and freeze `/data` before stopping & snapshotting
-                // so newly warmed files are guaranteed present on disk inside the CoW snapshot.
-                let _ = rt.exec(&w_id, "sync").await;
+                // Strip ephemeral cache env, flush dirty guest page cache, and freeze `/data` before stopping & snapshotting
+                // so newly warmed files are guaranteed present on disk inside the CoW snapshot without leaking credentials.
+                let _ = rt.exec(&w_id, "rm -f /data/.boxd-sccache.env && sync").await;
                 if let Some(client) = rt.client_for(&w_id).await {
                     let _ = client.fsfreeze().await;
                 }
@@ -1777,8 +1860,8 @@ struct CreateVmRequest {
     project_id: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default = "default_branch")]
-    branch: String,
+    #[serde(default)]
+    branch: Option<String>,
     #[serde(default = "default_vcpus")]
     vcpus: u32,
     #[serde(default = "default_mem_mib")]
@@ -1793,6 +1876,16 @@ struct CreateVmRequest {
     repo: Option<String>,
     #[serde(default, alias = "ref")]
     git_ref: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    stopped_ttl_secs: Option<i64>,
+    #[serde(default)]
+    ttl_protected: Option<bool>,
+    #[serde(default)]
+    cache_namespace_rw: Option<bool>,
+    #[serde(default)]
+    allow_protected_write: Option<bool>,
     #[serde(default)]
     created_by: Option<String>,
     #[serde(default)]
@@ -1905,6 +1998,73 @@ async fn get_vm(
     }
 }
 
+fn resolve_guest_sccache_proxy_endpoint(cfg: &cache_routes::S3ProxyConfig) -> String {
+    if let Ok(v) = std::env::var("BOXD_SCCACHE_PROXY_ENDPOINT") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.trim_end_matches('/').to_string();
+        }
+    }
+    if !cfg.proxy_endpoint.is_empty() && !cfg.proxy_endpoint.starts_with("http://0.0.0.0:") {
+        return cfg.proxy_endpoint.clone();
+    }
+    if let Some(ref bind) = cfg.proxy_bind {
+        let trimmed = bind.trim();
+        if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+            return format!("http://172.16.0.1:{port}");
+        }
+        if !trimmed.is_empty() {
+            return format!("http://{trimmed}");
+        }
+    }
+    "http://172.16.0.1:9002".to_string()
+}
+
+async fn write_guest_env_file_vsock(
+    rt: &FirecrackerManager,
+    vm_id: &str,
+    dest_path: &str,
+    content: &str,
+) -> Result<(), String> {
+    let secret_name = "boxd-sccache-env";
+    rt.inject_secret(vm_id, secret_name, content)
+        .await
+        .map_err(|e| e.to_string())?;
+    let esc_dest = dest_path.replace('\'', "'\\''");
+    let cmd = format!(
+        "umask 077 && mkdir -p \"$(dirname '{esc_dest}')\" && cp '/run/secrets/{secret_name}' '{esc_dest}' && chmod 0600 '{esc_dest}' && rm -f '/run/secrets/{secret_name}'"
+    );
+    let resp = rt.exec(vm_id, &cmd).await.map_err(|e| e.to_string())?;
+    if resp.exit_code != 0 {
+        return Err(format!(
+            "guest env write failed (exit {}): {}",
+            resp.exit_code,
+            resp.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_vm_image(
+    state: &AppState,
+    req_image: Option<&str>,
+    project_id: &str,
+) -> Option<String> {
+    if let Some(img) = req_image.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(img.to_string());
+    }
+    if let Ok(Some(toml_str)) = state.store.get_project_toml(project_id).await {
+        if let Ok(spec) = ProjectSpec::from_toml_str(&toml_str) {
+            return spec
+                .runtime
+                .image
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+    None
+}
+
 async fn provision_vm_record(
     state: &AppState,
     req: &CreateVmRequest,
@@ -1935,18 +2095,95 @@ async fn provision_vm_record(
         }
     }
 
-    // Enforce host memory / VM count admission control (auto-evicts stale idle VMs first).
-    ensure_memory_capacity(state, u64::from(req.mem_mib), 1, None).await?;
+    if let Some(ttl) = req.stopped_ttl_secs {
+        if ttl < 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "stopped_ttl_secs must be >= 0" }),
+            ));
+        }
+    }
+
+    let branch = req
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+    let clean_owner = req
+        .owner
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // #8 Multi-Image: resolve image (req.image -> project RuntimeSpec.image -> None) and validate BEFORE provisioning/inserting VM.
+    let resolved_image = resolve_vm_image(state, req.image.as_deref(), &req.project_id).await;
+    let resolved_rootfs: Option<PathBuf> = if let Some(ref rt) = state.runtime {
+        let p = rt
+            .resolve_rootfs_path(resolved_image.as_deref())
+            .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?;
+        Some(p)
+    } else {
+        if let Some(ref img) = resolved_image {
+            if img != "default" {
+                boxd_foundation::firecracker::validate_image_filename(img)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?;
+            }
+        }
+        None
+    };
+
+    // #10 Quotas: enforce configured project/owner/token limits before provisioning.
+    cost_ttl_routes::enforce_vm_quotas(
+        state,
+        &req.project_id,
+        clean_owner.as_deref(),
+        req.token_id.as_deref(),
+        1,
+        1,
+        1,
+    )
+    .await?;
 
     let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let name = req.name.clone().unwrap_or_else(|| vm_id.clone());
+
+    // #9 Cache Namespace Hygiene: provision grant BEFORE booting so protected branches (main/master) reject 403 cleanly.
+    let cache_grant = if req.cache_namespace_rw == Some(true) {
+        let grant = cache_routes::create_cache_namespace_grant(
+            &state.store,
+            &state.cache_config,
+            &req.project_id,
+            &branch,
+            true,
+            req.allow_protected_write.unwrap_or(false),
+            Some(vm_id.clone()),
+            clean_owner.clone(),
+            req.token_id.clone(),
+            None,
+            None,
+        )
+        .await?;
+        Some(grant)
+    } else {
+        None
+    };
+
+    // Enforce host memory / VM count admission control (auto-evicts stale idle VMs first).
+    if let Err(e) = ensure_memory_capacity(state, u64::from(req.mem_mib), 1, None).await {
+        if let Some(ref grant) = cache_grant {
+            let _ = state.store.revoke_cache_namespace(&grant.id).await;
+        }
+        return Err(e);
+    }
 
     // Provision CoW volume: prefer matching ready `repo@ref` template (v2.7),
     // then latest project snapshot, else fresh sparse base volume.
     let mut matched_template_id: Option<String> = None;
     let mut clone_on_miss: Option<(String, String)> = None;
-    let vol_handle = if let Some(ref repo_url) = req.repo {
-        let git_ref = req.git_ref.clone().unwrap_or_else(|| req.branch.clone());
+    let vol_res = if let Some(ref repo_url) = req.repo {
+        let git_ref = req.git_ref.clone().unwrap_or_else(|| branch.clone());
         match state.store.get_repo_template(repo_url, &git_ref).await {
             Ok(Some(tpl)) if tpl.status == "ready" && std::path::Path::new(&tpl.snapshot_path).exists() => {
                 matched_template_id = Some(tpl.id.clone());
@@ -1955,11 +2192,7 @@ async fn provision_vm_record(
                     path: PathBuf::from(tpl.snapshot_path),
                     kind: state.storage.kind(),
                 };
-                state
-                    .storage
-                    .clone_from_snapshot(&sh, &vm_id)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
+                state.storage.clone_from_snapshot(&sh, &vm_id).await
             }
             _ => {
                 clone_on_miss = Some((repo_url.clone(), git_ref));
@@ -1967,7 +2200,6 @@ async fn provision_vm_record(
                     .storage
                     .create_base_volume(&vm_id, configured_volume_size_gib())
                     .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
             }
         }
     } else {
@@ -1978,24 +2210,61 @@ async fn provision_vm_record(
                     path: PathBuf::from(snap.handle_path),
                     kind: state.storage.kind(),
                 };
+                state.storage.clone_from_snapshot(&sh, &vm_id).await
+            }
+            _ => {
                 state
                     .storage
-                    .clone_from_snapshot(&sh, &vm_id)
+                    .create_base_volume(&vm_id, configured_volume_size_gib())
                     .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?
             }
-            _ => state
-                .storage
-                .create_base_volume(&vm_id, configured_volume_size_gib())
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?,
+        }
+    };
+    let vol_handle = match vol_res {
+        Ok(vh) => vh,
+        Err(e) => {
+            if let Some(ref grant) = cache_grant {
+                let _ = state.store.revoke_cache_namespace(&grant.id).await;
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
         }
     };
 
     if let Some(ref rt) = state.runtime {
-        if let Err(e) = rt.start_vm(&vm_id, &vol_handle.path, req.vcpus, req.mem_mib).await {
+        if let Err(e) = rt
+            .start_vm_with_rootfs(
+                &vm_id,
+                &vol_handle.path,
+                req.vcpus,
+                req.mem_mib,
+                resolved_rootfs.as_deref(),
+            )
+            .await
+        {
             let _ = state.storage.destroy(&vol_handle).await;
+            if let Some(ref grant) = cache_grant {
+                let _ = state.store.revoke_cache_namespace(&grant.id).await;
+            }
             return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
+        }
+    }
+
+    // Write /data/.boxd-sccache.env (0600) inside guest via AF_VSOCK without logging secrets in exec_logs.
+    if let (Some(grant), Some(rt)) = (&cache_grant, &state.runtime) {
+        let proxy_ep = resolve_guest_sccache_proxy_endpoint(&state.cache_config);
+        let env_body = cache_routes::render_guest_sccache_env(
+            &proxy_ep,
+            &state.cache_config.bucket,
+            grant,
+        );
+        if let Err(e) = write_guest_env_file_vsock(rt, &vm_id, "/data/.boxd-sccache.env", &env_body).await {
+            rt.stop_vm(&vm_id).await;
+            let _ = state.storage.destroy(&vol_handle).await;
+            let _ = state.store.revoke_cache_namespace(&grant.id).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("failed to inject /data/.boxd-sccache.env: {e}") }),
+            ));
         }
     }
 
@@ -2004,16 +2273,21 @@ async fn provision_vm_record(
         id: vm_id.clone(),
         name: name.clone(),
         project_id: req.project_id.clone(),
-        branch: req.branch.clone(),
+        branch: branch.clone(),
         state: VmState::Running,
         fork_of: None,
         vcpus: req.vcpus,
         mem_mib: req.mem_mib,
         volume_path: Some(vol_handle.path.to_string_lossy().to_string()),
-        owner: req.owner.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        image: resolved_image.clone(),
+        owner: clean_owner,
         labels: req.labels.clone(),
         created_by: req.created_by.clone(),
         token_id: req.token_id.clone(),
+        accumulated_runtime_secs: 0,
+        stopped_ttl_secs: req.stopped_ttl_secs,
+        archived_at: None,
+        ttl_protected: req.ttl_protected.unwrap_or(false),
         last_active_at: now,
         last_started_at: now,
         created_at: now,
@@ -2023,6 +2297,9 @@ async fn provision_vm_record(
             rt.stop_vm(&vm_id).await;
         }
         let _ = state.storage.destroy(&vol_handle).await;
+        if let Some(ref grant) = cache_grant {
+            let _ = state.store.revoke_cache_namespace(&grant.id).await;
+        }
         let code = match e {
             StoreError::NameConflict => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -2086,7 +2363,26 @@ async fn provision_vm_record(
         created_at: now,
     };
     let _ = state.store.insert_operation(&op).await;
-    emit_event(state, "vm_created", json!({ "vm_id": vm_id, "name": name, "template_id": matched_template_id }));
+    emit_event(
+        state,
+        "vm_created",
+        json!({
+            "vm_id": vm_id,
+            "name": name,
+            "template_id": matched_template_id,
+            "image": resolved_image,
+            "cache_namespace_id": cache_grant.as_ref().map(|g| &g.id),
+        }),
+    );
+    let cache_ns_json = cache_grant.as_ref().map(|g| {
+        json!({
+            "id": g.id,
+            "prefix": g.prefix,
+            "writable": g.writable,
+            "bucket": state.cache_config.bucket,
+            "proxy_endpoint": resolve_guest_sccache_proxy_endpoint(&state.cache_config),
+        })
+    });
     Ok((
         StatusCode::ACCEPTED,
         json!({
@@ -2094,7 +2390,9 @@ async fn provision_vm_record(
             "vmId": vm_id,
             "state": "running",
             "volumePath": vm.volume_path,
+            "image": resolved_image,
             "templateId": matched_template_id,
+            "cacheNamespace": cache_ns_json,
             "setup": setup_result
         }),
     ))
@@ -2108,6 +2406,11 @@ async fn create_vm(
 ) -> impl IntoResponse {
     if let Err(err) = check_project_access(&principal, &req.project_id, "write") {
         return (err.0, Json(err.1));
+    }
+    if req.allow_protected_write == Some(true) {
+        if let Err(err) = require_admin(&principal) {
+            return (err.0, Json(err.1));
+        }
     }
     if let AuthPrincipal::Scoped(ref tok) = principal {
         if !tok.allowed_vm_ids.is_empty() {
@@ -2269,6 +2572,35 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "source vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    if src.state == VmState::Archived || src.volume_path.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            json!({
+                "error": "vm_archived",
+                "vmId": src.id,
+                "state": src.state.as_str(),
+                "hint": "Archived VMs have had their disk volume reclaimed and cannot be forked."
+            }),
+        ));
+    }
+    cost_ttl_routes::enforce_vm_quotas(
+        state,
+        &src.project_id,
+        src.owner.as_deref(),
+        src.token_id.as_deref(),
+        count as i64,
+        count as i64,
+        count as i64,
+    )
+    .await?;
+    let src_rootfs: Option<PathBuf> = if let Some(ref rt) = state.runtime {
+        Some(
+            rt.resolve_rootfs_path(src.image.as_deref())
+                .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?,
+        )
+    } else {
+        None
+    };
     ensure_memory_capacity(state, u64::from(src.mem_mib) * (count as u64), count, None).await?;
     let src_snap = if let Some(ref vol_path) = src.volume_path {
         let vol = VolumeHandle {
@@ -2299,7 +2631,7 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
     let mut created = Vec::new();
     let now = Utc::now();
     for _ in 0..count {
-    let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let child_vol = if let Some(ref sh) = src_snap {
             Some(
                 state
@@ -2324,17 +2656,31 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
             vcpus: src.vcpus,
             mem_mib: src.mem_mib,
             volume_path: child_vol.clone(),
+            image: src.image.clone(),
             owner: src.owner.clone(),
             labels: src.labels.clone(),
             created_by: src.created_by.clone(),
             token_id: src.token_id.clone(),
+            accumulated_runtime_secs: 0,
+            stopped_ttl_secs: None,
+            archived_at: None,
+            ttl_protected: false,
             last_active_at: now,
             last_started_at: now,
             created_at: now,
         };
         if let Some(ref rt) = state.runtime {
             if let Some(ref vp) = child_vol {
-                if let Err(e) = rt.start_vm(&vm_id, std::path::Path::new(vp), src.vcpus, src.mem_mib).await {
+                if let Err(e) = rt
+                    .start_vm_with_rootfs(
+                        &vm_id,
+                        std::path::Path::new(vp),
+                        src.vcpus,
+                        src.mem_mib,
+                        src_rootfs.as_deref(),
+                    )
+                    .await
+                {
                     return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })));
                 }
             }
@@ -2374,6 +2720,39 @@ async fn restore_vm_impl(state: &AppState, id: &str, snapshot_name: Option<&str>
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    if vm.state == VmState::Archived || vm.volume_path.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            json!({
+                "error": "vm_archived",
+                "vmId": vm.id,
+                "state": vm.state.as_str(),
+                "hint": "Archived VMs have had their disk volume reclaimed and cannot be restored."
+            }),
+        ));
+    }
+    let running_delta = if vm.state == VmState::Running { 0 } else { 1 };
+    cost_ttl_routes::enforce_vm_quotas(
+        state,
+        &vm.project_id,
+        vm.owner.as_deref(),
+        vm.token_id.as_deref(),
+        0,
+        running_delta,
+        0,
+    )
+    .await?;
+    if vm.state != VmState::Running {
+        ensure_memory_capacity(state, u64::from(vm.mem_mib), 1, Some(&vm.id)).await?;
+    }
+    let resolved_rootfs: Option<PathBuf> = if let Some(ref rt) = state.runtime {
+        Some(
+            rt.resolve_rootfs_path(vm.image.as_deref())
+                .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?,
+        )
+    } else {
+        None
+    };
     let snap = match snapshot_name {
         Some(name) => state.store.get_snapshot_by_name(&vm.id, name).await,
         None => state.store.get_latest_snapshot(&vm.id).await,
@@ -2399,9 +2778,15 @@ async fn restore_vm_impl(state: &AppState, id: &str, snapshot_name: Option<&str>
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
     }
     if let (Some(ref rt), Some(ref vp)) = (&state.runtime, &vm.volume_path) {
-        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+        rt.start_vm_with_rootfs(
+            &vm.id,
+            std::path::Path::new(vp),
+            vm.vcpus,
+            vm.mem_mib,
+            resolved_rootfs.as_deref(),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
     emit_event(state, "vm_restored", json!({ "vm_id": vm.id }));
@@ -2430,6 +2815,16 @@ async fn suspend_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Valu
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    if vm.state == VmState::Archived || vm.volume_path.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            json!({
+                "error": "vm_archived",
+                "vmId": vm.id,
+                "hint": "archived VM volume was reclaimed and cannot be suspended"
+            }),
+        ));
+    }
     let mut final_state = VmState::Stopped;
     let mut snap_bytes: Option<u64> = None;
     let mut mode = "stopped_disk_preserved";
@@ -2495,10 +2890,35 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    if vm.state == VmState::Archived || vm.volume_path.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            json!({
+                "error": "vm_archived",
+                "vmId": vm.id,
+                "state": vm.state.as_str(),
+                "hint": "Archived VMs have had their disk volume reclaimed and cannot be resumed."
+            }),
+        ));
+    }
+    let running_delta = if vm.state == VmState::Running { 0 } else { 1 };
+    cost_ttl_routes::enforce_vm_quotas(
+        state,
+        &vm.project_id,
+        vm.owner.as_deref(),
+        vm.token_id.as_deref(),
+        0,
+        running_delta,
+        0,
+    )
+    .await?;
     ensure_memory_capacity(state, u64::from(vm.mem_mib), 1, Some(&vm.id)).await?;
     let mut mode = "cold_boot";
     let mut clock_synced = false;
     if let Some(ref rt) = state.runtime {
+        let resolved_rootfs = rt
+            .resolve_rootfs_path(vm.image.as_deref())
+            .map_err(|e| (StatusCode::BAD_REQUEST, json!({ "error": e.to_string() })))?;
         if rt.mem_snapshot_exists(&vm.id).await {
             match rt.restore_from_memory_snapshot(&vm.id).await {
                 Ok(_) => {
@@ -2514,16 +2934,28 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
                     tracing::warn!(vm_id = %vm.id, error = %e, "memory snapshot restore failed; falling back to cold boot");
                     rt.delete_memory_snapshot(&vm.id).await;
                     if let Some(ref vp) = vm.volume_path {
-                        rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
-                            .await
-                            .map_err(|e2| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e2.to_string() })))?;
+                        rt.start_vm_with_rootfs(
+                            &vm.id,
+                            std::path::Path::new(vp),
+                            vm.vcpus,
+                            vm.mem_mib,
+                            Some(&resolved_rootfs),
+                        )
+                        .await
+                        .map_err(|e2| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e2.to_string() })))?;
                     }
                 }
             }
         } else if let Some(ref vp) = vm.volume_path {
-            rt.start_vm(&vm.id, std::path::Path::new(vp), vm.vcpus, vm.mem_mib)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+            rt.start_vm_with_rootfs(
+                &vm.id,
+                std::path::Path::new(vp),
+                vm.vcpus,
+                vm.mem_mib,
+                Some(&resolved_rootfs),
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
         }
     }
     let _ = state.store.update_vm_state(&vm.id, VmState::Running, true).await;
@@ -2565,6 +2997,7 @@ async fn delete_vm_impl(state: &AppState, id: &str, confirm: &str) -> Result<(St
         rt.delete_memory_snapshot(&vm.id).await;
     }
     state.cred_proxy.revoke_for_vm(&vm.id).await;
+    let _ = state.store.revoke_cache_namespaces_for_vm(&vm.id).await;
     if let Some(ref vp) = vm.volume_path {
         let vol = VolumeHandle {
             id: vm.id.clone(),
@@ -2630,6 +3063,17 @@ pub async fn ensure_vm_running_by_id(state: &AppState, id_or_name: &str) -> Resu
 }
 
 async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(), (StatusCode, Value)> {
+    if vm.state == VmState::Archived || vm.volume_path.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            json!({
+                "error": "vm_archived",
+                "vmId": vm.id,
+                "state": vm.state.as_str(),
+                "hint": "Archived VMs have had their disk volume reclaimed and cannot be resumed or executed."
+            }),
+        ));
+    }
     let Some(ref rt) = state.runtime else {
         return Ok(());
     };
@@ -2812,7 +3256,7 @@ async fn exec_vm_with_options_idem(
             let (status, exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
                 // POSIX tee to /tmp/boxd-logs/<task_id>.{out,err} so GET /v1/tasks/:id/log?offset= works live while running.
                 let wrapped = format!(
-                    "_bd=/tmp/boxd-logs; mkdir -p \"$_bd\"; _bo=\"$_bd/{bg_task_id}.out\"; _be=\"$_bd/{bg_task_id}.err\"; : >\"$_bo\"; : >\"$_be\"; ( {bg_cmd} ) >\"$_bo\" 2>\"$_be\"; _brc=$?; head -c 524288 \"$_bo\"; head -c 524288 \"$_be\" >&2; rm -f \"$_bo\" \"$_be\"; exit $_brc"
+                    "_bd=/tmp/boxd-logs; mkdir -p \"$_bd\"; _bo=\"$_bd/{bg_task_id}.out\"; _be=\"$_bd/{bg_task_id}.err\"; : >\"$_bo\"; : >\"$_be\"; ( [ -f /data/.boxd-sccache.env ] && . /data/.boxd-sccache.env; {bg_cmd} ) >\"$_bo\" 2>\"$_be\"; _brc=$?; head -c 524288 \"$_bo\"; head -c 524288 \"$_be\" >&2; rm -f \"$_bo\" \"$_be\"; exit $_brc"
                 );
                 let req = GuestExecRequest {
                     cmd: wrapped,
@@ -2943,8 +3387,9 @@ async fn exec_vm_with_options_idem(
     };
     let queue_wait_ms = q_start.elapsed().as_millis() as u64;
     let (exit_code, stdout, stderr, duration_ms, timed_out, detached_pid) = if let Some(ref rt) = state.runtime {
+        let wrapped_cmd = format!("[ -f /data/.boxd-sccache.env ] && . /data/.boxd-sccache.env; {cmd}");
         let req = GuestExecRequest {
-            cmd: cmd.to_string(),
+            cmd: wrapped_cmd,
             workdir: None,
             exec_id: Some(exec_id.clone()),
             timeout_secs,
@@ -3837,6 +4282,20 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+async fn response_to_mcp_result(resp: Response) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    if status.is_success() {
+        Ok((status, val))
+    } else {
+        Err((status, val))
+    }
+}
+
 async fn mcp_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -3885,7 +4344,12 @@ async fn mcp_handler(
                                 "owner": { "type": "string", "description": "Optional session/agent owner tag for multi-session isolation (defaults to X-Boxd-Owner or scoped token owner)" },
                                 "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional key/value string labels" },
                                 "repo": { "type": "string", "description": "Optional git repo URL to clone from cached repo@ref template (or shallow-clone on miss)" },
-                                "ref": { "type": "string", "description": "Optional git branch/tag/commit for repo template (default: main)" }
+                                "ref": { "type": "string", "description": "Optional git branch/tag/commit for repo template (default: main)" },
+                                "image": { "type": "string", "description": "Optional rootfs image name (e.g. dev-full-v1 or android-build-v1; see GET /v1/images)" },
+                                "stopped_ttl_secs": { "type": "integer", "description": "Optional per-VM stopped TTL in seconds (opt-in auto-archive when stopped > TTL)" },
+                                "ttl_protected": { "type": "boolean", "description": "Protect VM from any TTL archive/reclaim sweeps (default: false)" },
+                                "cache_namespace_rw": { "type": "boolean", "description": "Provision an isolated writable sccache S3 branch namespace and inject /data/.boxd-sccache.env (default: false; rejected on main/master unless allow_protected_write=true)" },
+                                "allow_protected_write": { "type": "boolean", "description": "Admin-only override to allow writable cache namespace on protected branches (default: false)" }
                             }
                         }
                     },
@@ -4147,6 +4611,50 @@ async fn mcp_handler(
                             },
                             "required": ["project_id", "vm_id"]
                         }
+                    },
+                    {
+                        "name": "sandbox_costs",
+                        "description": "Query aggregated VM runtime, disk, memory snapshot, and sccache usage costs by project/owner/token",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Optional project_id filter" },
+                                "owner": { "type": "string", "description": "Optional owner filter" },
+                                "token_id": { "type": "string", "description": "Optional token_id filter" },
+                                "include_deleted": { "type": "boolean", "description": "Include deleted/archived VMs in aggregation (default: false)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "cache_namespace_grant",
+                        "description": "Create/mint a scoped sccache S3 namespace grant for a project/branch (protected prefixes are RO unless admin allow_protected_write=true)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_id": { "type": "string", "description": "Project ID" },
+                                "branch": { "type": "string", "description": "Git branch name" },
+                                "writable": { "type": "boolean", "description": "Grant write access to canonical branch prefix (default: true)" },
+                                "allow_protected_write": { "type": "boolean", "description": "Admin-only override to allow writing protected prefixes (default: false)" },
+                                "vm_id": { "type": "string", "description": "Optional VM ID to bind grant to (revoked when VM is deleted)" },
+                                "owner": { "type": "string", "description": "Optional owner tag" },
+                                "fallback_prefixes": { "type": "array", "items": { "type": "string" }, "description": "Optional RO fallback prefixes on cache miss" },
+                                "max_bytes": { "type": "integer", "description": "Optional per-namespace byte quota for LRU eviction" }
+                            },
+                            "required": ["project_id", "branch"]
+                        }
+                    },
+                    {
+                        "name": "cache_evict",
+                        "description": "Trigger or dry-run LRU eviction on sccache S3 storage (admin-only; preserves protected objects unless include_protected=true)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "dry_run": { "type": "boolean", "description": "Preview eviction candidates without deleting (default: false)" },
+                                "namespace_id": { "type": "string", "description": "Optional namespace ID to scope eviction" },
+                                "max_bytes": { "type": "integer", "description": "Optional target byte cap override" },
+                                "include_protected": { "type": "boolean", "description": "Include protected prefixes (default: false)" }
+                            }
+                        }
                     }
                 ]
             }
@@ -4173,11 +4681,19 @@ async fn mcp_handler(
                     let mem_mib = args.get("mem_mib").and_then(|v| v.as_u64()).unwrap_or(2048) as u32;
                     let setup_cmd = args.get("setup_cmd").and_then(|v| v.as_str()).map(String::from);
                     let req_owner = args.get("owner").and_then(|v| v.as_str()).map(String::from);
+                    let image = args.get("image").and_then(|v| v.as_str()).map(String::from);
+                    let stopped_ttl_secs = args.get("stopped_ttl_secs").and_then(|v| v.as_i64());
+                    let ttl_protected = args.get("ttl_protected").and_then(|v| v.as_bool());
+                    let cache_namespace_rw = args.get("cache_namespace_rw").and_then(|v| v.as_bool());
+                    let allow_protected_write = args.get("allow_protected_write").and_then(|v| v.as_bool());
                     let labels: BTreeMap<String, String> = args
                         .get("labels")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .unwrap_or_default();
                     let mut owner_ok = check_project_access(&principal, &project_id, "write");
+                    if owner_ok.is_ok() && allow_protected_write == Some(true) {
+                        owner_ok = require_admin(&principal);
+                    }
                     let mut final_owner = req_owner.clone();
                     if owner_ok.is_ok() {
                         if let AuthPrincipal::Scoped(ref tok) = principal {
@@ -4205,7 +4721,7 @@ async fn mcp_handler(
                         Ok(()) => provision_vm_record(&state, &CreateVmRequest {
                             project_id,
                             name: args.get("name").and_then(|v| v.as_str()).map(String::from),
-                            branch,
+                            branch: Some(branch),
                             vcpus,
                             mem_mib,
                             setup_cmd,
@@ -4213,6 +4729,11 @@ async fn mcp_handler(
                             labels,
                             repo: args.get("repo").and_then(|v| v.as_str()).map(String::from),
                             git_ref: args.get("ref").and_then(|v| v.as_str()).map(String::from),
+                            image,
+                            stopped_ttl_secs,
+                            ttl_protected,
+                            cache_namespace_rw,
+                            allow_protected_write,
                             created_by,
                             token_id,
                         }, None).await,
@@ -4521,6 +5042,68 @@ async fn mcp_handler(
                     }
                     }
                 }
+                "sandbox_costs" => {
+                    let q = cost_ttl_routes::CostsQuery {
+                        project_id: args.get("project_id").and_then(|v| v.as_str()).map(String::from),
+                        owner: args.get("owner").and_then(|v| v.as_str()).map(String::from),
+                        token_id: args.get("token_id").and_then(|v| v.as_str()).map(String::from),
+                        include_deleted: args.get("include_deleted").and_then(|v| v.as_bool()),
+                    };
+                    let resp = cost_ttl_routes::get_costs(
+                        State(state.clone()),
+                        Extension(principal.clone()),
+                        Query(q),
+                    )
+                    .await
+                    .into_response();
+                    response_to_mcp_result(resp).await
+                }
+                "cache_namespace_grant" => {
+                    let project_id = args.get("project_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let branch = args.get("branch").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if project_id.trim().is_empty() || branch.trim().is_empty() {
+                        Err((StatusCode::BAD_REQUEST, json!({ "error": "missing required arguments: project_id and branch" })))
+                    } else {
+                        let fallback_prefixes: Option<Vec<String>> = args
+                            .get("fallback_prefixes")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let req = cache_routes::CreateCacheNamespaceRequest {
+                            project_id,
+                            branch,
+                            writable: args.get("writable").and_then(|v| v.as_bool()).unwrap_or(true),
+                            allow_protected_write: args.get("allow_protected_write").and_then(|v| v.as_bool()).unwrap_or(false),
+                            vm_id: args.get("vm_id").and_then(|v| v.as_str()).map(String::from),
+                            owner: args.get("owner").and_then(|v| v.as_str()).map(String::from),
+                            fallback_prefixes,
+                            max_bytes: args.get("max_bytes").and_then(|v| v.as_u64()),
+                        };
+                        let resp = cache_routes::create_cache_namespace(
+                            State(state.clone()),
+                            Extension(principal.clone()),
+                            headers.clone(),
+                            Json(req),
+                        )
+                        .await
+                        .into_response();
+                        response_to_mcp_result(resp).await
+                    }
+                }
+                "cache_evict" => {
+                    let req = cache_routes::EvictCacheRequest {
+                        dry_run: args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+                        namespace_id: args.get("namespace_id").and_then(|v| v.as_str()).map(String::from),
+                        max_bytes: args.get("max_bytes").and_then(|v| v.as_u64()),
+                        include_protected: args.get("include_protected").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    let resp = cache_routes::evict_cache(
+                        State(state.clone()),
+                        Extension(principal.clone()),
+                        Some(Json(req)),
+                    )
+                    .await
+                    .into_response();
+                    response_to_mcp_result(resp).await
+                }
                 other => {
                     return Json(json!({
                         "jsonrpc": "2.0",
@@ -4567,8 +5150,9 @@ async fn ui_page() -> Html<&'static str> {
     .running { background: #12261e; border-color: #238636; color: #3fb950; }
     .paused { background: #2b2111; border-color: #9e6a03; color: #d29922; }
     .stopped { background: #2d1b1b; border-color: #f85149; color: #ff7b72; }
-    input, button { border-radius: 6px; padding: 6px 10px; font-size: 13px; }
-    input { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; }
+    .archived { background: #1f242c; border-color: #6e7681; color: #8b949e; }
+    input, select, button { border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+    input, select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; }
     button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; cursor: pointer; }
     button.primary { background: #238636; border-color: #2ea043; color: #fff; }
     button.danger { background: #da3633; border-color: #f85149; color: #fff; }
@@ -4596,8 +5180,34 @@ async fn ui_page() -> Html<&'static str> {
     <button class="primary" onclick="refreshAll()">连接并刷新</button>
     <input id="proj" placeholder="project_id" value="medivhc-nexus-next" style="width:155px" />
     <input id="vmname" placeholder="可选名称" style="width:120px" />
+    <select id="imgselect" title="Rootfs 镜像">
+      <option value="">镜像: 默认</option>
+    </select>
     <button class="primary" onclick="createVm()">+ 新建沙箱</button>
     <span id="conn" class="muted">未连接 SSE</span>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h4 style="margin:0">成本与配额概览</h4>
+      <button onclick="loadCostsPanel()">刷新成本/配额</button>
+    </div>
+    <div id="costs-summary" class="muted" style="margin-bottom:8px">连接后加载成本统计与配额</div>
+    <table>
+      <thead><tr><th>项目</th><th>VM数 (运/暂/停/归)</th><th>运行时长(s)</th><th>实际磁盘(MiB)</th><th>内存快照(MiB)</th><th>缓存(MiB)</th><th>配额状态</th></tr></thead>
+      <tbody id="costs-projects"><tr><td colspan="7" class="muted">-</td></tr></tbody>
+    </table>
+    <div id="quotas-list" class="muted" style="margin-top:8px">配额规则: -</div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h4 style="margin:0">sccache 命名空间与 LRU 缓存</h4>
+      <button onclick="loadCachePanel()">刷新缓存状态</button>
+    </div>
+    <div id="cache-summary" class="muted" style="margin-bottom:8px">连接后加载 sccache 统计与命名空间</div>
+    <table>
+      <thead><tr><th>ID</th><th>项目 / 分支</th><th>前缀</th><th>权限</th><th>上限</th><th>状态</th></tr></thead>
+      <tbody id="cache-namespaces"><tr><td colspan="6" class="muted">-</td></tr></tbody>
+    </table>
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px">
@@ -4688,6 +5298,97 @@ async fn ui_page() -> Html<&'static str> {
         }, 2000);
       }
     }
+    async function loadImages() {
+      const res = await fetch('/v1/images', { headers: hdr() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const sel = document.getElementById('imgselect');
+      const cur = sel.value;
+      let opts = `<option value="">镜像: 默认 (${data.defaultImage || 'default'})</option>`;
+      for (const img of (data.images || [])) {
+        const mb = ((img.actual_bytes || 0) / 1048576).toFixed(0);
+        const tag = img.is_default ? ' [默认]' : '';
+        opts += `<option value="${img.name}">${img.name} (${mb} MiB)${tag}</option>`;
+      }
+      sel.innerHTML = opts;
+      if (cur) sel.value = cur;
+    }
+    async function loadCostsPanel() {
+      const [cRes, qRes] = await Promise.all([
+        fetch('/v1/costs', { headers: hdr() }),
+        fetch('/v1/quotas', { headers: hdr() }),
+      ]);
+      if (cRes.ok) {
+        const c = await cRes.json();
+        const t = c.totals || {};
+        const bs = t.by_state || {};
+        const diskMb = ((t.disk_actual_bytes || 0) / 1048576).toFixed(1);
+        const snapMb = ((t.mem_snapshot_bytes || 0) / 1048576).toFixed(1);
+        const cacheMb = ((t.cache_bytes || 0) / 1048576).toFixed(2);
+        document.getElementById('costs-summary').textContent =
+          `总VM: ${t.vm_count ?? 0} (运${bs.running ?? 0}/暂${bs.paused ?? 0}/停${bs.stopped ?? 0}/归${bs.archived ?? 0}) | 运行时长: ${t.runtime_secs ?? 0}s (${(t.vcpu_hours ?? 0).toFixed(2)} vCPU·h) | 实际盘: ${diskMb} MiB | 内存快照: ${snapMb} MiB | 缓存: ${cacheMb} MiB (${t.cache_objects ?? 0} 对象)`;
+        const tbody = document.getElementById('costs-projects');
+        const rows = c.by_project || [];
+        if (!rows.length) {
+          tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无项目成本数据</td></tr>';
+        } else {
+          tbody.innerHTML = rows.map(r => {
+            const rbs = r.by_state || {};
+            const qflag = (r.quota_exceeded && r.quota_exceeded.length) ? `超限: ${r.quota_exceeded.join(',')}` : (r.quota ? '正常' : '未设配额');
+            return `<tr>
+              <td><strong>${r.scope_id}</strong></td>
+              <td>${r.vm_count} (${rbs.running ?? 0}/${rbs.paused ?? 0}/${rbs.stopped ?? 0}/${rbs.archived ?? 0})</td>
+              <td>${r.runtime_secs}</td>
+              <td>${((r.disk_actual_bytes || 0) / 1048576).toFixed(1)}</td>
+              <td>${((r.mem_snapshot_bytes || 0) / 1048576).toFixed(1)}</td>
+              <td>${((r.cache_bytes || 0) / 1048576).toFixed(2)}</td>
+              <td>${qflag}</td>
+            </tr>`;
+          }).join('');
+        }
+      }
+      if (qRes.ok) {
+        const q = await qRes.json();
+        const qs = q.quotas || [];
+        document.getElementById('quotas-list').textContent = qs.length
+          ? '配额规则: ' + qs.map(x => `${x.scope_type}:${x.scope_id}(vms=${x.max_vms ?? '-'},run=${x.max_running_vms ?? '-'},disk=${x.max_disk_bytes ?? '-'})`).join(' | ')
+          : '配额规则: 暂无';
+      }
+    }
+    async function loadCachePanel() {
+      const [sRes, nRes] = await Promise.all([
+        fetch('/v1/cache/stats', { headers: hdr() }),
+        fetch('/v1/cache/namespaces', { headers: hdr() }),
+      ]);
+      if (sRes.ok) {
+        const s = await sRes.json();
+        const totMb = ((s.total_bytes || 0) / 1048576).toFixed(2);
+        const maxGb = ((s.max_bytes || 0) / 1073741824).toFixed(1);
+        const tgtGb = ((s.target_bytes || 0) / 1073741824).toFixed(1);
+        const protMb = ((s.protected_bytes || 0) / 1048576).toFixed(2);
+        const evictMb = ((s.evictable_bytes || 0) / 1048576).toFixed(2);
+        const p = s.proxy || {};
+        document.getElementById('cache-summary').textContent =
+          `桶: ${s.bucket} | 代理: ${s.proxy_endpoint} | 已用: ${totMb} MiB / ${maxGb} GiB (目标 ${tgtGb} GiB, ${s.object_count ?? 0} 对象) | 只读保护: ${protMb} MiB | 可淘汰: ${evictMb} MiB | Hit/Miss/Put/Deny/Evict: ${p.hits ?? 0}/${p.misses ?? 0}/${p.puts ?? 0}/${p.denied ?? 0}/${p.evictions ?? 0}`;
+      }
+      if (nRes.ok) {
+        const n = await nRes.json();
+        const tbody = document.getElementById('cache-namespaces');
+        const list = n.namespaces || [];
+        if (!list.length) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无可写缓存命名空间授权</td></tr>';
+        } else {
+          tbody.innerHTML = list.map(ns => `<tr>
+            <td class="muted">${ns.id}</td>
+            <td><strong>${ns.project_id}</strong> / ${ns.branch}</td>
+            <td class="muted">${ns.prefix}</td>
+            <td>${ns.writable ? 'RW' : 'RO'}${ns.allow_protected_write ? '+PROT' : ''}</td>
+            <td>${ns.max_bytes ? (ns.max_bytes / 1048576).toFixed(1) + ' MiB' : '全局'}</td>
+            <td>${ns.revoked_at ? '已吊销' : '活跃'}</td>
+          </tr>`).join('');
+        }
+      }
+    }
     async function refreshAll() {
       await loadStats();
       const res = await fetch('/v1/vms', { headers: hdr() });
@@ -4699,8 +5400,9 @@ async fn ui_page() -> Html<&'static str> {
       } else {
         tbody.innerHTML = data.vms.map(item => {
           const v = item.vm;
+          const imgLabel = v.image ? `<div class="muted">${v.image}</div>` : '';
           return `<tr>
-            <td><strong>${v.name}</strong><div class="muted">${v.id}</div></td>
+            <td><strong>${v.name}</strong><div class="muted">${v.id}</div>${imgLabel}</td>
             <td>${v.project_id}</td>
             <td><span class="badge ${v.state}">${v.state}</span></td>
             <td>${item.remaining_cooldown_secs}</td>
@@ -4715,13 +5417,15 @@ async fn ui_page() -> Html<&'static str> {
           </tr>`;
         }).join('');
       }
-      await loadProjects();
+      await Promise.all([loadProjects(), loadImages(), loadCostsPanel(), loadCachePanel()]);
       connectSse();
     }
     async function createVm() {
       const body = { project_id: document.getElementById('proj').value.trim() || 'demo' };
       const nm = document.getElementById('vmname').value.trim();
       if (nm) body.name = nm;
+      const img = document.getElementById('imgselect').value.trim();
+      if (img) body.image = img;
       const r = await fetch('/v1/vms', { method: 'POST', headers: hdr(), body: JSON.stringify(body) });
       out.textContent = JSON.stringify(await r.json(), null, 2);
       await refreshAll();
@@ -4813,6 +5517,9 @@ mod tests {
             build_sem,
             auth_token: "test-secret".into(),
             events,
+            cache_config: cache_routes::S3ProxyConfig::default(),
+            s3_backend: cache_routes::S3Client::memory(),
+            cache_metrics: Arc::new(cache_routes::CacheProxyMetrics::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5273,12 +5980,403 @@ mod tests {
         assert_eq!(t_arr[0]["status"], "ready");
         assert!(tw.contains("templateId"));
 
-        // MCP exposes 23 tools including sandbox_events
+        // MCP exposes 26 tools including sandbox_events and P2 cost/cache tools
         let (code, mc) = raw_http(&base, "POST", "/mcp", &b1_hdr, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).await;
         assert_eq!(code, 200);
         let tools = serde_json::from_str::<Value>(&mc).unwrap()["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 26);
         assert!(tools.iter().any(|t| t["name"] == "sandbox_events"));
+        assert!(tools.iter().any(|t| t["name"] == "sandbox_costs"));
+        assert!(tools.iter().any(|t| t["name"] == "cache_namespace_grant"));
+        assert!(tools.iter().any(|t| t["name"] == "cache_evict"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_custom_test_server(
+        runtime: Option<FirecrackerManager>,
+    ) -> (String, std::path::PathBuf, AppState) {
+        let dir = std::env::temp_dir().join(format!("boxd-api-p2-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        let storage = Arc::new(LocalCopyMockBackend::new(&dir));
+        let (events, _) = broadcast::channel(64);
+        let state = AppState {
+            store,
+            storage,
+            runtime,
+            cred_proxy: CredentialProxy::new(),
+            policy: SchedulerPolicy::default(),
+            build_sem: BuildSemaphore::new(2),
+            auth_token: "test-secret".into(),
+            events,
+            cache_config: cache_routes::S3ProxyConfig::default(),
+            s3_backend: cache_routes::S3Client::memory(),
+            cache_metrics: Arc::new(cache_routes::CacheProxyMetrics::default()),
+        };
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), dir, state)
+    }
+
+    #[tokio::test]
+    async fn p2_multi_image_listing_and_vm_provisioning() {
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        // 1. With FirecrackerManager pointing at temp images dir (including symlinked android-build-v1.ext4)
+        let img_base = std::env::temp_dir().join(format!("boxd-api-imgs-{}", Uuid::new_v4().simple()));
+        let img_dir = img_base.join("images");
+        let backing_dir = img_base.join("backing");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::create_dir_all(&backing_dir).unwrap();
+        let def_img = img_dir.join("dev-full-v1.ext4");
+        std::fs::write(&def_img, vec![0u8; 4096]).unwrap();
+        let android_backing = backing_dir.join("android-build-v1.ext4");
+        std::fs::write(&android_backing, vec![1u8; 8192]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&android_backing, img_dir.join("android-build-v1.ext4")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(img_dir.join("android-build-v1.ext4"), vec![1u8; 8192]).unwrap();
+
+        let mut fc_paths = FirecrackerPaths::default();
+        fc_paths.rootfs_ext4 = def_img;
+        fc_paths.images_dir = img_dir;
+        let (rt_base, rt_dir, _) = spawn_custom_test_server(Some(FirecrackerManager::new(fc_paths))).await;
+
+        let (code, _) = raw_http(&rt_base, "GET", "/v1/images", &[], "").await;
+        assert_eq!(code, 401);
+        let (code, imgs_raw) = raw_http(&rt_base, "GET", "/v1/images", &auth, "").await;
+        assert_eq!(code, 200);
+        let imgs_v: Value = serde_json::from_str(&imgs_raw).unwrap();
+        assert_eq!(imgs_v["defaultImage"], "dev-full-v1");
+        let imgs = imgs_v["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert!(imgs.iter().any(|i| i["name"] == "android-build-v1" && i["is_default"] == false));
+        assert!(imgs.iter().any(|i| i["name"] == "dev-full-v1" && i["is_default"] == true));
+
+        // Invalid / missing images are rejected before spawning Firecracker
+        for bad_img in ["../etc/passwd", "a/b", ".hidden", "missing-image"] {
+            let (code, _) = raw_http(
+                &rt_base,
+                "POST",
+                "/v1/vms",
+                &auth,
+                &format!(r#"{{"project_id":"demo","image":"{bad_img}"}}"#),
+            )
+            .await;
+            assert_eq!(code, 400, "expected 400 for CreateVm image={bad_img}");
+
+            let mcp_req = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"sandbox_acquire","arguments":{{"project_id":"demo","image":"{bad_img}"}}}}}}"#
+            );
+            let (code, mcp_out) = raw_http(&rt_base, "POST", "/mcp", &auth, &mcp_req).await;
+            assert_eq!(code, 200);
+            let mcp_v: Value = serde_json::from_str(&mcp_out).unwrap();
+            assert_eq!(mcp_v["error"]["code"], 400, "expected MCP 400 for image={bad_img}");
+        }
+
+        // 2. With mock runtime: default vs project RuntimeSpec.image vs explicit image, plus fork inheritance
+        let (base, dir, _) = spawn_custom_test_server(None).await;
+        let proj_toml = r#"
+[project]
+id = "android-proj"
+repo_url = "https://github.com/medivhc/nexus-next"
+workdir = "/data/workspace"
+
+[runtime]
+image = "android-build-v1"
+"#;
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/projects",
+            &auth,
+            &serde_json::to_string(&json!({ "spec_toml": proj_toml })).unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        // Default omitted -> None
+        let (code, def_out) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"demo"}"#).await;
+        assert_eq!(code, 202);
+        let def_v: Value = serde_json::from_str(&def_out).unwrap();
+        assert!(def_v["image"].is_null());
+
+        // Project RuntimeSpec.image fallback
+        let (code, proj_out) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"android-proj"}"#).await;
+        assert_eq!(code, 202);
+        let proj_v: Value = serde_json::from_str(&proj_out).unwrap();
+        assert_eq!(proj_v["image"], "android-build-v1");
+
+        // Explicit image via MCP sandbox_acquire + fork inheritance
+        let mcp_acq = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_acquire","arguments":{"project_id":"demo","image":"android-build-v1.ext4"}}}"#;
+        let (code, acq_out) = raw_http(&base, "POST", "/mcp", &auth, mcp_acq).await;
+        assert_eq!(code, 200);
+        let acq_v: Value = serde_json::from_str(&acq_out).unwrap();
+        let inner: Value = serde_json::from_str(acq_v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["image"], "android-build-v1.ext4");
+        let src_id = inner["vmId"].as_str().unwrap();
+
+        let (code, fork_out) = raw_http(&base, "POST", &format!("/v1/vms/{src_id}/fork"), &auth, r#"{"count":1}"#).await;
+        assert_eq!(code, 202);
+        let child_id = serde_json::from_str::<Value>(&fork_out).unwrap()["forked"][0].as_str().unwrap().to_string();
+        let (code, child_get) = raw_http(&base, "GET", &format!("/v1/vms/{child_id}"), &auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&child_get).unwrap()["image"], "android-build-v1.ext4");
+
+        let _ = std::fs::remove_dir_all(&img_base);
+        let _ = std::fs::remove_dir_all(&rt_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_cache_namespace_routes_and_vm_rw_injection() {
+        use cache_routes::S3Backend;
+
+        let (base, dir, state) = spawn_custom_test_server(None).await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        // Seed protected + evictable objects in memory S3 backend
+        state
+            .s3_backend
+            .put_object("boxd-sccache", "medivhc-nexus-next/keep", vec![1u8; 300], None)
+            .await
+            .unwrap();
+        state
+            .s3_backend
+            .put_object("boxd-sccache", "projects/demo/branches/feat-1/old", vec![2u8; 250], None)
+            .await
+            .unwrap();
+
+        // Scoped token for project "demo"
+        let (code, tk_out) = raw_http(&base, "POST", "/v1/tokens", &auth, r#"{"label":"c-tok","owner":"alice","project_id":"demo"}"#).await;
+        assert_eq!(code, 201);
+        let scoped_bearer = format!("Bearer {}", serde_json::from_str::<Value>(&tk_out).unwrap()["token"].as_str().unwrap());
+        let scoped = [("Authorization", scoped_bearer.as_str()), ("Content-Type", "application/json")];
+
+        // Protected branches rejected with 403 protected_cache_prefix
+        for br in ["main", "master"] {
+            let (code, body) = raw_http(
+                &base,
+                "POST",
+                "/v1/cache/namespaces",
+                &auth,
+                &format!(r#"{{"project_id":"demo","branch":"{br}","writable":true}}"#),
+            )
+            .await;
+            assert_eq!(code, 403);
+            assert!(body.contains("protected_cache_prefix"));
+        }
+        // Non-admin cannot set allow_protected_write
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/cache/namespaces",
+            &scoped,
+            r#"{"project_id":"demo","branch":"main","writable":true,"allow_protected_write":true}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Create writable feature namespace -> returns secret once, redacted on GET
+        let (code, ns_out) = raw_http(
+            &base,
+            "POST",
+            "/v1/cache/namespaces",
+            &scoped,
+            r#"{"project_id":"demo","branch":"feat/cache"}"#,
+        )
+        .await;
+        assert_eq!(code, 201);
+        let ns_v: Value = serde_json::from_str(&ns_out).unwrap();
+        let ns_id = ns_v["id"].as_str().unwrap().to_string();
+        let secret = ns_v["secret_key"].as_str().unwrap().to_string();
+        assert_eq!(ns_v["prefix"], "projects/demo/branches/feat-cache/");
+        assert!(ns_v["env"].as_str().unwrap().contains("unset SCCACHE_S3_NO_CREDENTIALS"));
+
+        let (code, list_out) = raw_http(&base, "GET", "/v1/cache/namespaces", &scoped, "").await;
+        assert_eq!(code, 200);
+        assert!(!list_out.contains(&secret));
+
+        // CreateVmRequest with cache_namespace_rw=true rejects main (403), succeeds on feature branch, revokes on delete
+        let (code, _) = raw_http(
+            &base,
+            "POST",
+            "/v1/vms",
+            &auth,
+            r#"{"project_id":"demo","branch":"main","cache_namespace_rw":true}"#,
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        let (code, vm_out) = raw_http(
+            &base,
+            "POST",
+            "/v1/vms",
+            &auth,
+            r#"{"project_id":"demo","name":"cache-vm","branch":"feat/rw","cache_namespace_rw":true}"#,
+        )
+        .await;
+        assert_eq!(code, 202);
+        let vm_v: Value = serde_json::from_str(&vm_out).unwrap();
+        let vm_id = vm_v["vmId"].as_str().unwrap().to_string();
+        assert_eq!(vm_v["cacheNamespace"]["prefix"], "projects/demo/branches/feat-rw/");
+
+        let (code, _) = raw_http(
+            &base,
+            "DELETE",
+            &format!("/v1/vms/{vm_id}"),
+            &[("Authorization", "Bearer test-secret"), ("X-Confirm-Delete", "cache-vm")],
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, after_del) = raw_http(&base, "GET", "/v1/cache/namespaces", &auth, "").await;
+        assert_eq!(code, 200);
+        assert!(!after_del.contains("projects/demo/branches/feat-rw/"));
+
+        // Sync + Stats + Evict (scoped 403, admin dry_run & real preserving protected=1)
+        let (code, sync_out) = raw_http(&base, "POST", "/v1/cache/sync", &auth, "{}").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&sync_out).unwrap()["scanned_objects"], 2);
+
+        let (code, stats_out) = raw_http(&base, "GET", "/v1/cache/stats", &auth, "").await;
+        assert_eq!(code, 200);
+        let stats_v: Value = serde_json::from_str(&stats_out).unwrap();
+        assert_eq!(stats_v["protected_bytes"], 300);
+        assert_eq!(stats_v["evictable_bytes"], 250);
+
+        let (code, _) = raw_http(&base, "POST", "/v1/cache/evict", &scoped, r#"{"max_bytes":300}"#).await;
+        assert_eq!(code, 403);
+
+        let (code, dry_out) = raw_http(&base, "POST", "/v1/cache/evict", &auth, r#"{"dry_run":true,"max_bytes":300}"#).await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&dry_out).unwrap()["evicted_count"], 1);
+
+        let (code, ev_out) = raw_http(&base, "POST", "/v1/cache/evict", &auth, r#"{"dry_run":false,"max_bytes":300}"#).await;
+        assert_eq!(code, 200);
+        let ev_v: Value = serde_json::from_str(&ev_out).unwrap();
+        assert_eq!(ev_v["evicted_count"], 1);
+        assert_eq!(ev_v["after_bytes"], 300);
+        assert!(state.s3_backend.head_object("boxd-sccache", "medivhc-nexus-next/keep").await.unwrap().is_some());
+
+        let (code, _) = raw_http(&base, "DELETE", &format!("/v1/cache/namespaces/{ns_id}"), &scoped, "").await;
+        assert_eq!(code, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_quotas_429_and_archived_409_lifecycle() {
+        let (base, dir, _) = spawn_custom_test_server(None).await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        // 1. Configure project quota: max_vms=2, max_running_vms=1
+        let (code, _) = raw_http(
+            &base,
+            "PUT",
+            "/v1/quotas",
+            &auth,
+            r#"{"scope_type":"project","scope_id":"qproj","max_vms":2,"max_running_vms":1}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        // Create VM #1 -> 202
+        let (code, v1_out) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"qproj","name":"q-1"}"#).await;
+        assert_eq!(code, 202);
+        let vm1 = serde_json::from_str::<Value>(&v1_out).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        // Create VM #2 while VM #1 is running -> 429 quota_exceeded (max_running_vms)
+        let (code, q_err) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"qproj","name":"q-2"}"#).await;
+        assert_eq!(code, 429);
+        assert_eq!(serde_json::from_str::<Value>(&q_err).unwrap()["error"], "quota_exceeded");
+
+        // Suspend VM #1 -> Stopped (0 running)
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm1}/suspend"), &auth, "{}").await;
+        assert_eq!(code, 200);
+
+        // Create VM #2 now succeeds -> 202 (total 2, running 1)
+        let (code, v2_out) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"qproj","name":"q-2"}"#).await;
+        assert_eq!(code, 202);
+        let vm2 = serde_json::from_str::<Value>(&v2_out).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        // Fork VM #2 -> 429 quota_exceeded (max_vms=2)
+        let (code, fork_err) = raw_http(&base, "POST", &format!("/v1/vms/{vm2}/fork"), &auth, r#"{"count":1}"#).await;
+        assert_eq!(code, 429);
+        assert_eq!(serde_json::from_str::<Value>(&fork_err).unwrap()["error"], "quota_exceeded");
+
+        // Resume VM #1 while VM #2 is running -> 429 quota_exceeded (max_running_vms=1)
+        let (code, res_err) = raw_http(&base, "POST", &format!("/v1/vms/{vm1}/resume"), &auth, "{}").await;
+        assert_eq!(code, 429);
+        assert_eq!(serde_json::from_str::<Value>(&res_err).unwrap()["error"], "quota_exceeded");
+
+        // Restore VM #1 while VM #2 is running -> 429 quota_exceeded (max_running_vms=1)
+        let (code, rst_err) = raw_http(&base, "POST", &format!("/v1/vms/{vm1}/restore"), &auth, "{}").await;
+        assert_eq!(code, 429);
+        assert_eq!(serde_json::from_str::<Value>(&rst_err).unwrap()["error"], "quota_exceeded");
+
+        // Remove quota so later fork/resume checks test archived behavior cleanly
+        let (code, _) = raw_http(&base, "DELETE", "/v1/quotas/project/qproj", &auth, "").await;
+        assert_eq!(code, 200);
+
+        // 2. Suspend VM #2 and protect it with an active activity lease; archive VM #1 via TTL sweep
+        let (code, _) = raw_http(&base, "POST", &format!("/v1/vms/{vm2}/suspend"), &auth, "{}").await;
+        assert_eq!(code, 200);
+        let (code, _) = raw_http(
+            &base,
+            "PUT",
+            &format!("/v1/vms/{vm2}/activity-leases/hold"),
+            &auth,
+            r#"{"ttl_seconds":3600}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        // TTL sweep with ttl_secs=0 archives VM #1 while VM #2 is shielded by its active lease
+        let (code, dry_sw) = raw_http(
+            &base,
+            "POST",
+            "/v1/admin/vms/ttl-sweep",
+            &auth,
+            r#"{"dry_run":true,"ttl_secs":0,"action":"archive"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let dry_v: Value = serde_json::from_str(&dry_sw).unwrap();
+        assert_eq!(dry_v["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(dry_v["candidates"][0]["vm_id"], vm1);
+
+        let (code, real_sw) = raw_http(
+            &base,
+            "POST",
+            "/v1/admin/vms/ttl-sweep",
+            &auth,
+            r#"{"dry_run":false,"ttl_secs":0,"action":"archive"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&real_sw).unwrap()["affected"], json!([vm1]));
+
+        // 3. Archived VM rejects resume, restore, suspend, fork, and exec with 409 vm_archived
+        for (path, payload) in [
+            (format!("/v1/vms/{vm1}/resume"), "{}"),
+            (format!("/v1/vms/{vm1}/restore"), "{}"),
+            (format!("/v1/vms/{vm1}/suspend"), "{}"),
+            (format!("/v1/vms/{vm1}/fork"), r#"{"count":1}"#),
+            (format!("/v1/vms/{vm1}/exec"), r#"{"cmd":"echo hi"}"#),
+        ] {
+            let (code, body) = raw_http(&base, "POST", &path, &auth, payload).await;
+            assert_eq!(code, 409, "expected 409 vm_archived on POST {path}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"], "vm_archived");
+        }
+        let (code, vm1_after) = raw_http(&base, "GET", &format!("/v1/vms/{vm1}"), &auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&vm1_after).unwrap()["state"], "archived");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -34,6 +34,7 @@
 | `GET` | `/v1/projects/:id/counters/:name` | - | `200` | 查看指定计数器当前值（未初始化返回 `0`） |
 | `POST` | `/v1/projects/:id/counters/:name/next` | 可选 `{ "prefix": "R", "min_value": 272 }` | `200` | 原子递增并返回 `{ "projectId", "name", "value", "formatted": "R272", "updatedAt" }`（杜绝多会话 `R` 编号撞号） |
 | `PUT` | `/v1/projects/:id/counters/:name` | `{ "value": 300, "force": false }` | `200` | 设置/抬高计数器下限（回退需主令牌 + `force: true`，否则 `409`） |
+| `DELETE` | `/v1/projects/:id/counters/:name` | 仅主令牌 | `200` | 删除指定项目计数器（便于清理测试计数器） |
 | `GET` | `/v1/operations/:id` | - | `200` | 返回 `OperationRecord`（`status`: `accepted` / `running` / `succeeded` / `failed`, `result_json`） |
 | `GET` | `/v1/templates` | - | `200` | 列出动态 `repo@ref` 预热模板（`id`, `repo_url`, `git_ref`, `resolved_commit`, `status`） |
 | `POST` | `/v1/templates/warmup` | `{ "repo": "https://...", "ref": "main", "vcpus?": 4, "mem_mib?": 2048 }` | `202` | 异步构建 `repo@ref` CoW 模板快照，后续 `POST /v1/vms` 传相同 `repo`/`ref` 秒级克隆 |
@@ -65,7 +66,7 @@
 | `DELETE` | `/v1/tasks` | - | `200` | 清理所有已结束（非 `queued`/`running`）任务记录 |
 | `GET` | `/v1/vms/:id/tasks` | 查询参数 `limit` | `200` | `{ "tasks": [ExecTaskRecord] }`（每 VM 自动最多留存 200 条） |
 | `DELETE` | `/v1/vms/:id/tasks` | - | `200` | 清理该 VM 所有已结束任务记录 |
-| `GET` | `/v1/tasks/:task_id` | - | `200` | 返回异步任务状态与输出（含 `stdout_truncated`、`stdout_total_bytes`、`stderr_truncated`、`stderr_total_bytes`） |
+| `GET` | `/v1/tasks/:task_id` | - | `200` | 返回异步任务状态与输出（含 `stdout/stderr_truncated`、`stdout/stderr_total_bytes`；`is_build: true` 完成后附带 `timing` 与最佳努力 `sccache` 统计） |
 | `GET` | `/v1/tasks/:task_id/log` | 查询参数 `offset=0`, `limit=65536`, `stream=stdout\|stderr` | `200` | 增量读取任务日志（运行中实时读 `/tmp/boxd-logs/<task_id>.{out,err}`，结束后读 SQLite），返回 `live`, `offset`, `nextOffset`, `totalBytes`, `eof`, `content` |
 | `POST` | `/v1/tasks/:task_id/cancel` | - | `200` | 取消任务并向 Guest `exec_id` 进程组发送 `SIGTERM`→`SIGKILL` |
 | `GET` | `/v1/vms/:id/ssh` | - | `200` | `{ "vmId", "user": "<vm_id>", "legacyUser": "root", "routing": "username", "command": "ssh -p 2222 <vm_id>@127.0.0.1", "host": "127.0.0.1", "port": 2222, "guestIp", "pinned", "nexusService": "boxd-l1/boxd-ssh" }` |
@@ -80,7 +81,7 @@
 | `POST` | `/v1/vms/:id/files/fetch` | `{ "url": "https://...", "path": "/data/workspace/...", "sha256?" }` | `200` | 由 L2 服务端直接 `curl` 拉取（绕开弱 Nexus 中继），可选校验 `sha256` |
 | `PUT` | `/v1/vms/:id/files/chunk` | 查询参数 `upload_id`, `index`；原始二进制体（上限 `32 MiB`） | `200` | 幂等写入 `/var/lib/boxd/uploads/<id>/<upload_id>/<index:06>.part` |
 | `GET` | `/v1/vms/:id/files/uploads/:upload_id` | - | `200` | 查询已落盘分片列表 `parts: [{ index, bytes }]`、`totalBytes`，支持断点续传 |
-| `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name" }` | `200` | 流式按序拼接至 `/var/lib/boxd/uploads/<id>/<dest_name>`，计算返回 `bytes`、`sha256`、`stagedPath` 并删除分片目录 |
+| `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name", "dest_path?", "extract?" }` | `200` | 流式按序拼接至 L1 `/var/lib/boxd/uploads/<id>/<dest_name>`；若提供 `dest_path`（限 `/data/workspace/`）则自动写入客机（`extract: true` 时自动按 `.tar.gz` 解压），返回 `stagedPath`、`guestPath`、`extracted`、`bytes`、`sha256` |
 | `GET` | `/v1/vms/:id/netcheck` | - | `200` | 一键诊断 L2 DNS、中科大 crates、`rustfs:9000`、GitHub、`CARGO_HOME`、swap 与 `/data` 剩余空间 |
 | `GET` | `/v1/vms/:id/logs` | 查询参数 `limit`（默认 `50`） | `200` | `{ "logs": [ExecLogRecord] }`（每 VM SQLite 最多保留 200 条） |
 | `GET` | `/v1/vms/:id/events` | 查询参数 `limit`（默认 `50`，上限 `500`） | `200` | 按 VM 持久化事件时间线（创建/启动/休眠/恢复/准入驱逐/租约更新与到期预警/启动对账/转后台任务） |
@@ -144,7 +145,7 @@
 | `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd`, `owner`, `labels`, `repo`, `ref`, `image`, `stopped_ttl_secs`, `ttl_protected`, `cache_namespace_rw`, `allow_protected_write` | 创建或克隆预热快照/`repo@ref` 模板获得隔离 L2（支持指定镜像、`stopped_ttl_secs` 与分支可写 `sccache`） |
 | `sandbox_events` | `vm_id` | `limit` | 查询 VM 持久化生命周期事件时间线 |
 | `sandbox_fork` | `vm_id` | `count`（默认 `1`） | CoW 磁盘冷启动 Fork（继承源 VM `image`） |
-| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM；自动加载 `/data/.boxd-sccache.env`） |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach`, `detach_on_timeout` | **同步首选**（自动唤醒 `paused`/`stopped` VM；自动加载 `/data/.boxd-sccache.env`；`detach_on_timeout: true` 超时不杀自动转后台 `taskId`） |
 | `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长任务 |
 | `sandbox_read_file` | `vm_id`, `path` | `offset`, `limit` | 分页读取 `/data/` 文件并附带 `totalBytes`/`truncated` |
 | `sandbox_search` | `vm_id`, `pattern` | `path`, `max_results` | 在 `/data/` 下 `grep -rnI` 搜索（排除 `.git`/`target`/`node_modules`） |
@@ -163,7 +164,7 @@
 | `project_fast_check` | `project_id`, `vm_id` | - | 强制 `cd <workdir>` 后执行 `[verify].lint_cmd` |
 | `project_fast_test` | `project_id`, `vm_id` | - | 强制 `cd <workdir>` 后执行 `[verify].test_cmd` |
 | `sandbox_costs` | - | `project_id`, `owner`, `token_id`, `include_deleted` | 按项目/owner/token 聚合运行时长、磁盘与缓存占用及配额状态 |
-| `cache_namespace_grant` | `project_id`, `branch` | `writable`, `allow_protected_write`, `vm_id`, `owner`, `fallback_prefixes`, `max_bytes` | 签发项目分支 `sccache` S3 命名空间授权 |
+| `cache_namespace_grant` | `project_id`, `branch` | `writable`, `allow_protected_write`, `vm_id`, `owner`, `fallback_prefixes`, `max_bytes` | 签发项目分支 `sccache` S3 命名空间授权（若 `vm_id` 指向运行中 VM，自动注入 `/data/.boxd-sccache.env` 并返回 `envWritten`） |
 | `cache_evict` | - | `dry_run`, `namespace_id`, `max_bytes`, `include_protected` | 触发或演练 `sccache` S3 LRU 淘汰（仅主令牌） |
 
 ## 5. SSE 实时事件流

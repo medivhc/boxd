@@ -84,7 +84,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/projects/:id/counters", get(list_project_counters))
         .route(
             "/v1/projects/:id/counters/:name",
-            get(get_project_counter).put(set_project_counter),
+            get(get_project_counter)
+                .put(set_project_counter)
+                .delete(delete_project_counter),
         )
         .route(
             "/v1/projects/:id/counters/:name/next",
@@ -566,6 +568,21 @@ async fn set_project_counter(
             StatusCode::CONFLICT,
             Json(json!({ "error": "refusing to lower counter without admin force=true" })),
         ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn delete_project_counter(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((id, name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    match state.store.delete_project_counter(&id, &name).await {
+        Ok(true) => (StatusCode::OK, Json(json!({ "projectId": id, "name": name, "deleted": true }))),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "counter not found" }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -1094,6 +1111,10 @@ struct CommitUploadRequest {
     upload_id: String,
     total_chunks: usize,
     dest_name: String,
+    #[serde(default)]
+    dest_path: Option<String>,
+    #[serde(default)]
+    extract: bool,
 }
 
 async fn commit_vm_file_chunks(
@@ -1166,10 +1187,57 @@ async fn commit_vm_file_chunks(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
     };
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    emit_event(&state, "file_upload_committed", json!({ "vm_id": id, "dest": req.dest_name, "bytes": total_bytes, "sha256": sha }));
+    // Optionally push the committed file directly into the Guest `/data/workspace` (and unpack if `extract=true`).
+    let mut guest_path_out: Option<String> = None;
+    let mut extracted = false;
+    if let Some(ref raw_dest) = req.dest_path {
+        let dest = raw_dest.trim().trim_end_matches('/');
+        let ok_prefix = if req.extract {
+            dest == "/data/workspace" || dest.starts_with("/data/workspace/")
+        } else {
+            dest.starts_with("/data/workspace/")
+        };
+        if !ok_prefix || dest.contains("..") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "dest_path must stay strictly inside /data/workspace/ without '..'" })),
+            );
+        }
+        let committed_bytes = match tokio::fs::read(&out_path).await {
+            Ok(b) => b,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+        };
+        if req.extract {
+            let tmp_tar = format!("/tmp/.boxd-commit-{}.tar.gz", &Uuid::new_v4().simple().to_string()[..10]);
+            if let Err((c, b)) = write_bytes_into_vm(&state, &id, &tmp_tar, &committed_bytes).await {
+                return (c, Json(b));
+            }
+            if state.runtime.is_some() {
+                let esc_dest = dest.replace('\'', "'\\''");
+                let cmd = format!(
+                    "mkdir -p '{esc_dest}' && tar -xzf '{tmp_tar}' -C '{esc_dest}'; rc=$?; rm -f '{tmp_tar}'; exit $rc"
+                );
+                match exec_vm_impl(&state, &id, &cmd, false).await {
+                    Ok((_, r)) if r["exitCode"].as_i64().unwrap_or(-1) == 0 => {}
+                    Ok((_, r)) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "tar extraction failed", "detail": r }))),
+                    Err((c, b)) => return (c, Json(b)),
+                }
+            }
+            extracted = true;
+            guest_path_out = Some(dest.to_string());
+        } else {
+            if let Err((c, b)) = write_bytes_into_vm(&state, &id, dest, &committed_bytes).await {
+                return (c, Json(b));
+            }
+            guest_path_out = Some(dest.to_string());
+        }
+    }
+    emit_event(&state, "file_upload_committed", json!({ "vm_id": id, "dest": req.dest_name, "bytes": total_bytes, "sha256": sha, "guest_path": guest_path_out, "extracted": extracted }));
     (StatusCode::OK, Json(json!({
         "vmId": id,
         "stagedPath": out_path.to_string_lossy(),
+        "guestPath": guest_path_out,
+        "extracted": extracted,
         "bytes": total_bytes,
         "sha256": sha
     })))
@@ -2020,7 +2088,7 @@ fn resolve_guest_sccache_proxy_endpoint(cfg: &cache_routes::S3ProxyConfig) -> St
     "http://172.16.0.1:9002".to_string()
 }
 
-async fn write_guest_env_file_vsock(
+pub(crate) async fn write_guest_env_file_vsock(
     rt: &FirecrackerManager,
     vm_id: &str,
     dest_path: &str,
@@ -3195,6 +3263,8 @@ async fn exec_vm_with_options_idem(
             stdout_truncated: false,
             stderr_truncated: false,
             duration_ms: None,
+            timing: None,
+            sccache: None,
             created_at: now,
             updated_at: now,
         };
@@ -3302,10 +3372,17 @@ async fn exec_vm_with_options_idem(
                 Ok(Some(cur)) if cur.status == "cancelled" => "cancelled",
                 _ => status,
             };
+            let timing_val = json!({ "queueWaitMs": queue_wait_ms, "execMs": exec_ms });
             let _ = bg_state
                 .store
                 .update_exec_task(&bg_task_id, final_status, exit_code, &stdout, &stderr, duration_ms)
                 .await;
+            if is_build {
+                let _ = bg_state
+                    .store
+                    .update_exec_task_stats(&bg_task_id, Some(&timing_val), sccache.as_ref())
+                    .await;
+            }
             let _ = bg_state
                 .store
                 .record_exec_log(
@@ -4401,8 +4478,9 @@ async fn mcp_handler(
                                 "cmd": { "type": "string", "description": "Shell command to execute inside /data/workspace" },
                                 "is_build": { "type": "boolean", "description": "Acquire a build semaphore slot (default: false)" },
                                 "async": { "type": "boolean", "description": "Compat alias for sandbox_exec_async (default: false)" },
-                                "timeout_secs": { "type": "integer", "description": "Optional timeout; kills guest process group on expiry (exit 124)" },
-                                "detach": { "type": "boolean", "description": "Detach stdio and return detachedPid immediately (default: false)" }
+                                "timeout_secs": { "type": "integer", "description": "Optional timeout; kills guest process group on expiry (exit 124) unless detach_on_timeout=true" },
+                                "detach": { "type": "boolean", "description": "Detach stdio and return detachedPid immediately (default: false)" },
+                                "detach_on_timeout": { "type": "boolean", "description": "When true with timeout_secs, promote a running sync exec to a background taskId instead of killing it on timeout (returns promotedToTask=true)" }
                             },
                             "required": ["vm_id", "cmd"]
                         }

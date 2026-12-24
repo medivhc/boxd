@@ -49,6 +49,10 @@ pub struct ExecTaskRecord {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub timing: Option<serde_json::Value>,
+    #[serde(default)]
+    pub sccache: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -342,6 +346,7 @@ impl BoxdStore {
             "ALTER TABLE exec_tasks ADD COLUMN stderr_total_bytes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stdout_truncated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE exec_tasks ADD COLUMN stderr_truncated INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE exec_tasks ADD COLUMN stats_json TEXT",
             "ALTER TABLE vms ADD COLUMN owner TEXT",
             "ALTER TABLE vms ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
             "ALTER TABLE vms ADD COLUMN created_by TEXT",
@@ -973,6 +978,11 @@ impl BoxdStore {
         .bind(task.updated_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
+        if task.timing.is_some() || task.sccache.is_some() {
+            let _ = self
+                .update_exec_task_stats(&task.id, task.timing.as_ref(), task.sccache.as_ref())
+                .await;
+        }
 
         // Enforce per-VM task retention cap (N6).
         let _ = sqlx::query(
@@ -1028,6 +1038,36 @@ impl BoxdStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn update_exec_task_stats(
+        &self,
+        id: &str,
+        timing: Option<&serde_json::Value>,
+        sccache: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let payload = serde_json::json!({
+            "timing": timing,
+            "sccache": sccache,
+        });
+        let raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+        sqlx::query("UPDATE exec_tasks SET stats_json = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(&raw)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_project_counter(&self, project_id: &str, name: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM project_counters WHERE project_id = ?1 AND name = ?2")
+            .bind(project_id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn get_exec_task(&self, id: &str) -> Result<Option<ExecTaskRecord>> {
@@ -2360,6 +2400,14 @@ fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
     let exit_i: Option<i64> = r.get("exit_code");
     let out_trunc_i: i64 = r.get("stdout_truncated");
     let err_trunc_i: i64 = r.get("stderr_truncated");
+    let stats_raw: Option<String> = r.try_get("stats_json").ok().flatten();
+    let (timing, sccache) = match stats_raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+        Some(v) => (
+            v.get("timing").filter(|x| !x.is_null()).cloned(),
+            v.get("sccache").filter(|x| !x.is_null()).cloned(),
+        ),
+        None => (None, None),
+    };
     ExecTaskRecord {
         id: r.get("id"),
         vm_id: r.get("vm_id"),
@@ -2375,6 +2423,8 @@ fn row_to_exec_task(r: sqlx::sqlite::SqliteRow) -> ExecTaskRecord {
         stdout_truncated: out_trunc_i != 0,
         stderr_truncated: err_trunc_i != 0,
         duration_ms: r.get("duration_ms"),
+        timing,
+        sccache,
         created_at: parse_ts(r.get("created_at")),
         updated_at: parse_ts(r.get("updated_at")),
     }

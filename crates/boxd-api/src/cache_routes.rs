@@ -1770,6 +1770,23 @@ pub async fn create_cache_namespace(
         &rec,
     );
 
+    // Best-effort: if granting to an existing running VM, inject /data/.boxd-sccache.env (0600) directly.
+    let mut env_written = false;
+    if let (Some(vm_id), Some(rt)) = (rec.vm_id.as_deref(), state.runtime.as_ref()) {
+        if rt.client_for(vm_id).await.is_some() {
+            if let Ok(()) = crate::write_guest_env_file_vsock(
+                rt,
+                vm_id,
+                "/data/.boxd-sccache.env",
+                &env_snippet,
+            )
+            .await
+            {
+                env_written = true;
+            }
+        }
+    }
+
     emit_event(
         &state,
         "cache_namespace_created",
@@ -1781,6 +1798,7 @@ pub async fn create_cache_namespace(
             "writable": rec.writable,
             "vm_id": rec.vm_id,
             "owner": rec.owner,
+            "env_written": env_written,
         }),
     );
 
@@ -1804,6 +1822,7 @@ pub async fn create_cache_namespace(
             "max_bytes": rec.max_bytes,
             "created_at": rec.created_at,
             "env": env_snippet,
+            "envWritten": env_written,
             "warning": "Store secret_key securely; plaintext is returned only once."
         })),
     )

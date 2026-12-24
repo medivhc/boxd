@@ -152,7 +152,7 @@ export BOXD_API_TOKEN="<由用户提供>"
   - **自动 `4 GiB` Swap**：当内存 `<= 4.5 GiB` 且 `/data` 可用 `>= 10 GiB` 时自动创建并启用 `/data/.boxd-swapfile`，避免 `rustc` 链接阶段 OOM `signal 9`。
   - **当前默认 `/data` 稀疏盘**：`24 GiB`（`BOXD_VOLUME_SIZE_GIB=24`）。
 - **根文件系统 `/` 是只读的**：所有代码与构建产物请放在 `/data/workspace` 下。
-- **可用 MCP 工具（23/23 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步（支持 `detach_on_timeout: true` 超时不杀转后台 `taskId`），`sandbox_exec_async` 为长任务首选；新增 `sandbox_events`（持久化事件时间线）、`project_counter_next`（原子分配 `R` 编号防撞号），以及 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`、`sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
+- **可用 MCP 工具（26/26 已接通，均含完整 JSON Schema `inputSchema`）**：`sandbox_exec` 主打同步（`inputSchema` 已声明 `detach_on_timeout: true`，超时不杀自动转后台 `taskId`），`sandbox_exec_async` 为长任务首选；已含 `sandbox_events`、`project_counter_next`、`sandbox_costs`、`cache_namespace_grant`、`cache_evict`，以及 `sandbox_read_file`、`sandbox_search`、`sandbox_apply_patch`、`sandbox_tasks_list`、`sandbox_task_purge`、`sandbox_pin_ssh`。
 - **v2.7 预装 UI 自动化与调试工具**：`dev-full-v1.ext4` 已升级 **`Node v22.20.0`** 并预置 **`playwright-core` + `chrome-headless-shell`**（`/opt/playwright` & `/opt/pw-browsers`，已导出 `NODE_PATH`、`PLAYWRIGHT_BROWSERS_PATH`、`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`），以及 **`tcpdump`、`iproute2`（`ip`/`ss`）、`strace`**、`/etc/gitconfig` 与默认 `SCCACHE_S3_KEY_PREFIX`。
 - **独立 `boxd` CLI（`crates/boxd-cli`）**：可直接使用 `boxd connect`（自愈隧道守卫）、`boxd ssh <vm>`（用户名路由）、`boxd exec <vm> <cmd> --detach-on-timeout --timeout 30`、`boxd logs <task_id> --follow`、`boxd events <vm>`、`boxd netcheck <vm>`、`boxd template ls|warmup <repo> [ref]`、`boxd token create|ls|revoke` 与 `boxd counter next <project> <name>`。
 - **v2.2 可靠性保证**：`exec` 自动刷新活跃度并对 `paused`/`stopped` VM 透明唤醒；内存快照恢复自动校准 UTC 时钟（`clockSynced: true`）；磁盘快照自动执行 `sync` + `fsfreeze`（`synced: true`，回滚不丢文件）；SQLite 已开启 WAL 模式；**注意**：MCP 错误以标准 JSON-RPC `{ "error": { "code", "message" } }` 返回（HTTP `200`），客户端务必先检查 `resp.get("error")` 再读取 `resp.get("result")`。
@@ -210,13 +210,13 @@ echo "VM_ID=$VM_ID"
      -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
      -d '{"url":"https://example.com/src.tar.gz","path":"/data/workspace/src.tar.gz"}'
 
-   # 方式 3D：分片上传 + 断点续传查询
+   # 方式 3D：分片上传 + 断点续传查询（传 dest_path 可自动搬运入 Guest，extract=true 自动解压 .tar.gz）
    curl -fsS -X PUT "$BOXD_API_URL/v1/vms/$VM_ID/files/chunk?upload_id=u1&index=0" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" --data-binary @part0.bin
    curl -fsS "$BOXD_API_URL/v1/vms/$VM_ID/files/uploads/u1" -H "Authorization: Bearer $BOXD_API_TOKEN"
    curl -fsS -X POST "$BOXD_API_URL/v1/vms/$VM_ID/files/commit" \
      -H "Authorization: Bearer $BOXD_API_TOKEN" -H "Content-Type: application/json" \
-     -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz"}'
+     -d '{"upload_id":"u1","total_chunks":1,"dest_name":"bundle.tar.gz","dest_path":"/data/workspace/bundle.tar.gz"}'
    ```
 
 ### 4.4 执行命令、异步长任务与 Rust 极速编译（`sccache` 只读共享缓存）
@@ -344,14 +344,15 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_exec","arguments":{"vm_id":"'"$VM_ID"'","cmd":"echo MCP_OK","is_build":false}}}'
 ```
 
-可用工具一览（21/21 已接通，均含标准 `inputSchema`）：
+可用工具一览（26/26 已接通，均含标准 `inputSchema`；完整参数表见 [api-and-mcp-reference.md](./api-and-mcp-reference.md#4-mcp-json-rpc-工具参考26-个全量含-inputschema)）：
 
 | 工具名 | 必填参数 | 可选参数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd` | 获取沙箱（支持 `setup_cmd` 初始化与指定内存） |
-| `sandbox_fork` | `vm_id` | `count` | 纯磁盘 CoW 冷启动 Fork |
-| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach` | **同步首选**（自动唤醒 `paused`/`stopped` VM） |
-| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长构建/测试 |
+| `sandbox_acquire` | - | `project_id`, `branch`, `name`, `vcpus`, `mem_mib`, `setup_cmd`, `owner`, `labels`, `repo`, `ref`, `image`, `stopped_ttl_secs`, `ttl_protected`, `cache_namespace_rw`, `allow_protected_write` | 获取沙箱（支持 `image`、`repo@ref` 模板、TTL 与分支可写 `sccache`） |
+| `sandbox_events` | `vm_id` | `limit` | 查询 VM 持久化生命周期事件时间线 |
+| `sandbox_fork` | `vm_id` | `count` | 纯磁盘 CoW 冷启动 Fork（继承源 VM `image`） |
+| `sandbox_exec` | `vm_id`, `cmd` | `is_build`, `async`, `timeout_secs`, `detach`, `detach_on_timeout` | **同步首选**（自动唤醒 `paused`/`stopped` VM；`detach_on_timeout: true` 超时不杀转后台 `taskId`） |
+| `sandbox_exec_async` | `vm_id`, `cmd` | `is_build`, `timeout_secs` | **异步首选**：立即返回 `taskId`，后台运行长构建/测试（完成后附带 `timing`/`sccache`） |
 | `sandbox_read_file` | `vm_id`, `path` | `offset`, `limit` | 分页读取 `/data/` 文件（含 `totalBytes` / `truncated`） |
 | `sandbox_search` | `vm_id`, `pattern` | `path`, `max_results` | 在 `/data/` 下 `grep -rnI` 搜索（自动跳过 `.git`/`target`/`node_modules`） |
 | `sandbox_apply_patch` | `vm_id`, `path`, `target`, `replacement` | - | 经 hex JSON 精确替换文件内容（免 shell 引号踩坑） |
@@ -367,8 +368,12 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
 | `sandbox_resume` | `vm_id` | - | 恢复（优先热恢复并自动校准客机 UTC 时钟） |
 | `sandbox_delete` | `vm_id`, `confirm` | - | 确认销毁（`confirm` = `vm_id` 或 `name`，并释放名称） |
 | `project_warmup` | `project_id` | - | 触发项目异步依赖预热并记录指纹 |
+| `project_counter_next` | `project_id`, `name` | `prefix`, `min_value` | 原子分配项目递增编号（如 `R272`），防多会话撞号 |
 | `project_fast_check` | `project_id`, `vm_id` | - | 在项目 `workdir` 下执行 `[verify].lint_cmd` |
 | `project_fast_test` | `project_id`, `vm_id` | - | 在项目 `workdir` 下执行 `[verify].test_cmd` |
+| `sandbox_costs` | - | `project_id`, `owner`, `token_id`, `include_deleted` | 按项目/owner/token 聚合运行时长、磁盘与缓存占用及配额状态 |
+| `cache_namespace_grant` | `project_id`, `branch` | `writable`, `allow_protected_write`, `vm_id`, `owner`, `fallback_prefixes`, `max_bytes` | 签发项目分支 `sccache` S3 命名空间授权（运行中 VM 自动写 `/data/.boxd-sccache.env`） |
+| `cache_evict` | - | `dry_run`, `namespace_id`, `max_bytes`, `include_protected` | 触发或演练 `sccache` S3 LRU 淘汰（仅主令牌） |
 
 ---
 
@@ -376,9 +381,9 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
 
 **禁止事项**：
 - 不要将 `BOXD_API_TOKEN`、`PAT` 或 `nxj2-` 加入码输出到日志或提交到仓库。
-- 不要尝试往 `http://172.16.0.1:9000/boxd-sccache` 写入（只读防投毒，必返 `403`）。
+- 不要尝试往 `http://172.16.0.1:9000/boxd-sccache` 写入（只读防投毒，必返 `403`）；可写分支缓存请走 `172.16.0.1:9002` + `cache_namespace_grant`。
 - 不要把源码或 Cargo 缓存写入 `/root` 或 `/opt`（`/` 为只读挂载，统一放 `/data`）。
-- 不要重复使用已删除 VM 的 `name`（`UNIQUE` 约束会导致 `500`）。
+- 已知边界说明：① `hot-fork-evaluation.md` 为 ADR 方案评估结论（不启用跨 VM 内存热 Fork）；② `boxd` 独立 CLI 需在客户端通过 `cargo build --release -p boxd-cli` 构建安装或直接拷贝；③ SSH 用户名路由网关仅放行 `BOXD_SSH_AUTHORIZED_KEYS`（默认 `/home/boxd/.ssh/authorized_keys`）中登记的客户端公钥。
 
 | 现象 | 原因与快速修复 |
 | :--- | :--- |
@@ -389,7 +394,7 @@ curl -fsS -X POST "$BOXD_API_URL/mcp" \
 | L2 中 `cargo` 无法解析 `mirrors.ustc.edu.cn` | 检查 L2 `/etc/resolv.conf` 是否为 `223.5.5.5` / `119.29.29.29`（若为 `127.0.0.53` 请通知管理员按运维手册修复基础镜像） |
 | `sccache` 报错拒绝 RW 凭据 | 镜像默认导出 `SCCACHE_S3_NO_CREDENTIALS=true`；仅 Warmup 写入任务前执行 `unset SCCACHE_S3_NO_CREDENTIALS` |
 | `DELETE /v1/vms/:id` 返回 `409` | 必须设置请求头 `X-Confirm-Delete: <vm_id 或 vm_name>` |
-| `ssh -p 2222` 连到了另一台 VM | 多 VM 并发时 `2222` 路由到最新启动的 L2；并发场景改用 `POST /v1/vms/:id/exec` |
+| `ssh -p 2222` 连到了另一台 VM 或报 `Permission denied` | 改用用户名路由 `ssh -p 2222 <vm_id>@127.0.0.1`（或 `<name>@127.0.0.1`）；若被拒，请确认客户端公钥已加入 `boxd-l1` 的 `BOXD_SSH_AUTHORIZED_KEYS`（默认 `/home/boxd/.ssh/authorized_keys`） |
 
 ---
 

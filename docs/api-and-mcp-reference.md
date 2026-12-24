@@ -7,8 +7,8 @@
 
 | 方法 | 路径 | 说明 | 关键返回字段 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.5"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
-| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.5"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
+| `GET` | `/v1/health` | 存活与健康检查（Nexus 探针使用） | `status`, `api_version` (`"2.6"`), `runtime_mode`, `active_microvms`, `storage_backend`, `build_slots_available`, `build_slots_capacity` |
+| `GET` | `/v1/stats` | 控制台聚合水位（无敏感数据） | `api_version` (`"2.6"`), `vms.{total,running,paused,stopped}`, `active_microvms`, `running_mem_mib`, `max_running_mem_mib`, `max_running_vms`, `projects`, `build_slots_{available,capacity}`, `tap_pool_{available,capacity}`, `mem_snapshot_bytes`, `max_mem_snapshot_bytes`, `max_paused_vms`, `min_residency_secs`, `idle_pause_secs`, `paused_stop_secs`, `max_concurrent_builds`, `auto_resume`, `auto_resume_from_stopped`, `pinned_ssh_vm` |
 | `GET` | `/ui` | 嵌入式单页 Web 控制台 | `text/html` |
 
 ## 2. 受保护 REST 端点（主令牌 `BOXD_API_TOKEN` 或受限子令牌 `bxd_...`）
@@ -40,8 +40,8 @@
 
 | 方法 | 路径 | 请求头 / 请求体 | 成功状态 | 说明 |
 | :--- | :--- | :--- | :---: | :--- |
-| `GET` | `/v1/vms` | 查询参数 `owner?`, `label?`（`k=v` 或 `k`） | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "owner", "labels", "vm": VmRecord, "remaining_cooldown_secs" }] }`（子令牌强制仅返回授权范围内 VM） |
-| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`, `X-Boxd-Owner`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?", "owner?", "labels?" }` | `202` | 自动克隆项目最新预热快照，否则创建 `BOXD_VOLUME_SIZE_GIB`（L1 现网 `24`）稀疏卷；支持开机后执行幂等 `setup_cmd` 及会话归属标签 |
+| `GET` | `/v1/vms` | 查询参数 `owner?`, `label?`（`k=v` 或 `k`） | `200` | `{ "vms": [{ "vmId", "id", "name", "project_id", "state", "owner", "labels", "lease_expires_at", "vm": VmRecord, "remaining_cooldown_secs" }] }`（子令牌强制仅返回授权范围内 VM） |
+| `POST` | `/v1/vms` | 可选头 `Idempotency-Key`, `X-Boxd-Owner`；体 `{ "project_id", "name?", "branch?", "vcpus?", "mem_mib?", "setup_cmd?", "owner?", "labels?" }` | `202` / `503` | 内存准入控制（超 `max_running_mem_mib` / `max_running_vms` 时先自动休眠无租约的最久空闲 VM，仍不足返回 `503 insufficient_host_memory`） |
 | `GET` | `/v1/vms/:id` | - | `200` | 返回单个 `VmRecord`；不存在返回 `404` |
 | `DELETE` | `/v1/vms/:id` | **必选头** `X-Confirm-Delete: <id或name>` | `200` | 缺头/不匹配返回 `409`；停进程、删内存快照、吊销 `cred-proxy` 令牌、销毁卷，保留历史日志 |
 | `GET` | `/v1/vms/:id/snapshots` | - | `200` | `{ "snapshots": [SnapshotRecord] }` |
@@ -80,7 +80,9 @@
 | `POST` | `/v1/vms/:id/files/commit` | `{ "upload_id", "total_chunks", "dest_name" }` | `200` | 流式按序拼接至 `/var/lib/boxd/uploads/<id>/<dest_name>`，计算返回 `bytes`、`sha256`、`stagedPath` 并删除分片目录 |
 | `GET` | `/v1/vms/:id/netcheck` | - | `200` | 一键诊断 L2 DNS、中科大 crates、`rustfs:9000`、GitHub、`CARGO_HOME`、swap 与 `/data` 剩余空间 |
 | `GET` | `/v1/vms/:id/logs` | 查询参数 `limit`（默认 `50`） | `200` | `{ "logs": [ExecLogRecord] }`（每 VM SQLite 最多保留 200 条） |
-| `PUT` | `/v1/vms/:id/activity-leases/:task_id` | `{ "ttl_seconds": 3600 }` | `200` | 写入/续期保活租约，防止空闲回收器驱逐 |
+| `PUT` | `/v1/vms/:id/activity-leases/:task_id` | `{ "ttl_seconds": 3600 }` | `200` | 写入/续期保活租约，防止空闲回收器与内存准入器驱逐（到期时间在 `GET /v1/vms` 的 `lease_expires_at` 透出） |
+| `GET` | `/v1/admin/storage/orphans` | 仅主令牌 | `200` | 扫描 `volumes/vms/*.img` 与 `mem-snapshots/*` 中无 DB 归属的孤儿文件 |
+| `POST` | `/v1/admin/storage/gc` | 仅主令牌；体 `{ "dry_run": true }` | `200` | 清理孤儿卷与孤儿内存快照（默认 `dry_run: true`） |
 
 ### 2.4 秘钥与能力令牌（控制面）
 
@@ -187,6 +189,8 @@ test_cmd = "cargo test"
 | `BOXD_TAP_POOL_SIZE` | `4` | 启动预创建的空闲 `bxpool*` TAP 数量 |
 | `BOXD_MEM_SNAP_DIR` | `/var/lib/boxd/storage/mem-snapshots` | 同 VM `zstd` 内存快照存储目录（`0700`） |
 | `BOXD_VOLUME_SIZE_GIB` | `4` | 新建稀疏 `/data` ext4 卷大小（1–64 GiB） |
+| `BOXD_MAX_RUNNING_MEM_MIB` | 宿主机 `MemTotal - 1792` | 同时 `running` VM 的内存准入上限（`boxd-l1` 推荐 `6144`） |
+| `BOXD_MAX_RUNNING_VMS` | `4` | 同时 `running` VM 数量上限（超限自动休眠无租约空闲 VM，否则 `503`） |
 | `BOXD_CRED_PROXY_BIND` | 无 | 设置如 `172.16.0.1:7421` 启动宿主机凭证转发代理 |
 | `BOXD_SSH_BIND_ADDR` | 无 | 设置如 `127.0.0.1:2222` 启动 `boxd-ssh` 监听 |
 | `BOXD_SSH_MODE` | `gateway` | `gateway`（`russh 0.65` 用户名路由堡垒网关）或 `tcp`（旧版直通转发） |

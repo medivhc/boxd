@@ -500,6 +500,32 @@ impl BoxdStore {
             .any(|r| parse_ts(r.get::<String, _>("expires_at")) > now))
     }
 
+    /// Returns a map of `vm_id -> latest active lease expiry` for all unexpired leases (v2.6).
+    pub async fn active_lease_expiries(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>> {
+        let rows = sqlx::query("SELECT vm_id, expires_at FROM activity_leases")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map: std::collections::HashMap<String, DateTime<Utc>> = std::collections::HashMap::new();
+        for r in rows {
+            let exp = parse_ts(r.get::<String, _>("expires_at"));
+            if exp <= now {
+                continue;
+            }
+            let vm_id: String = r.get("vm_id");
+            map.entry(vm_id)
+                .and_modify(|cur| {
+                    if exp > *cur {
+                        *cur = exp;
+                    }
+                })
+                .or_insert(exp);
+        }
+        Ok(map)
+    }
+
     /// Checks 7-day idempotency key; returns existing operation if matching hash,
     /// or `StoreError::IdempotencyConflict` if the same key is reused with different parameters.
     pub async fn find_idempotent_operation(

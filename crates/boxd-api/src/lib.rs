@@ -101,6 +101,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vms/:id/logs", get(list_vm_logs))
         .route("/v1/vms/:id/activity-leases/:task_id", put(upsert_lease))
         .route("/v1/events/stream", get(events_stream))
+        .route("/v1/admin/storage/orphans", get(list_storage_orphans))
+        .route("/v1/admin/storage/gc", post(gc_storage_orphans))
         .route("/mcp", post(mcp_handler).get(mcp_method_not_allowed))
         .route_layer(middleware::from_fn_with_state(state.clone(), bearer_auth));
 
@@ -563,11 +565,257 @@ fn configured_volume_size_gib() -> u32 {
         .unwrap_or(4)
 }
 
+fn read_host_mem_total_mib() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn configured_max_running_mem_mib(has_runtime: bool) -> u64 {
+    if let Some(v) = std::env::var("BOXD_MAX_RUNNING_MEM_MIB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 256)
+    {
+        return v;
+    }
+    if !has_runtime {
+        return 65536;
+    }
+    // Leave ~1.75 GiB headroom on L1 host to prevent Firecracker OOM cascading kills.
+    match read_host_mem_total_mib() {
+        Some(total) => total.saturating_sub(1792).max(1024),
+        None => 4096,
+    }
+}
+
+fn configured_max_running_vms(has_runtime: bool) -> usize {
+    if let Some(v) = std::env::var("BOXD_MAX_RUNNING_VMS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return v;
+    }
+    if has_runtime { 4 } else { 64 }
+}
+
+/// Ensures host memory/VM count stays within safe budget before starting/resuming MicroVMs (v2.6).
+/// Automatically suspends least-recently-active idle `Running` VMs (without active leases)
+/// to reclaim memory; returns `503 Service Unavailable` if still over budget.
+async fn ensure_memory_capacity(
+    state: &AppState,
+    needed_mib: u64,
+    needed_vms: usize,
+    exclude_vm_id: Option<&str>,
+) -> Result<(), (StatusCode, Value)> {
+    let has_rt = state.runtime.is_some();
+    let max_mem = configured_max_running_mem_mib(has_rt);
+    let max_vms = configured_max_running_vms(has_rt);
+    let now = Utc::now();
+    let vms = state
+        .store
+        .list_vms()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })))?;
+
+    let mut running: Vec<VmRecord> = vms
+        .into_iter()
+        .filter(|v| v.state == VmState::Running)
+        .filter(|v| exclude_vm_id.map(|ex| ex != v.id.as_str()).unwrap_or(true))
+        .collect();
+    // Oldest activity first so eviction hits the stalest idle VM.
+    running.sort_by_key(|v| v.last_active_at);
+
+    let mut cur_mem: u64 = running.iter().map(|v| u64::from(v.mem_mib)).sum();
+    let mut cur_vms: usize = running.len();
+
+    if cur_mem + needed_mib <= max_mem && cur_vms + needed_vms <= max_vms {
+        return Ok(());
+    }
+
+    let leases = state.store.active_lease_expiries(now).await.unwrap_or_default();
+    let mut evicted: Vec<String> = Vec::new();
+    for victim in running {
+        if cur_mem + needed_mib <= max_mem && cur_vms + needed_vms <= max_vms {
+            break;
+        }
+        // Never evict a VM protected by an unexpired activity lease.
+        if leases.contains_key(&victim.id) {
+            continue;
+        }
+        if suspend_vm_impl(state, &victim.id).await.is_ok() {
+            cur_mem = cur_mem.saturating_sub(u64::from(victim.mem_mib));
+            cur_vms = cur_vms.saturating_sub(1);
+            evicted.push(victim.id.clone());
+            emit_event(
+                state,
+                "vm_admission_evicted",
+                json!({ "vm_id": victim.id, "freed_mib": victim.mem_mib }),
+            );
+        }
+    }
+
+    if cur_mem + needed_mib <= max_mem && cur_vms + needed_vms <= max_vms {
+        return Ok(());
+    }
+
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": "insufficient_host_memory",
+            "runningMemMib": cur_mem,
+            "requestedMemMib": needed_mib,
+            "maxRunningMemMib": max_mem,
+            "runningVms": cur_vms,
+            "requestedVms": needed_vms,
+            "maxRunningVms": max_vms,
+            "evictedVms": evicted,
+            "hint": "Suspend or delete idle VMs, or request a smaller mem_mib (e.g. 2048)"
+        }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct StorageGcRequest {
+    #[serde(default = "default_true")]
+    dry_run: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn scan_storage_orphans(state: &AppState) -> Result<(Vec<Value>, Vec<Value>, u64), String> {
+    let data_root = std::env::var("BOXD_DATA_ROOT").unwrap_or_else(|_| "/var/lib/boxd/storage".into());
+    let mem_snap_root = std::env::var("BOXD_MEM_SNAP_DIR")
+        .unwrap_or_else(|_| format!("{data_root}/mem-snapshots"));
+    let vms = state.store.list_vms().await.map_err(|e| e.to_string())?;
+    let active_ids: std::collections::HashSet<String> = vms.into_iter().map(|v| v.id).collect();
+
+    let mut orphan_vols = Vec::new();
+    let mut orphan_snaps = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    let vol_dir = PathBuf::from(format!("{data_root}/volumes/vms"));
+    if let Ok(mut rd) = tokio::fs::read_dir(&vol_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let id_key = fname.strip_suffix(".img").unwrap_or(&fname);
+            if !active_ids.contains(id_key) {
+                let bytes = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(bytes);
+                orphan_vols.push(json!({
+                    "name": fname,
+                    "path": entry.path().to_string_lossy(),
+                    "bytes": bytes,
+                }));
+            }
+        }
+    }
+
+    let snap_dir = PathBuf::from(&mem_snap_root);
+    if let Ok(mut rd) = tokio::fs::read_dir(&snap_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !active_ids.contains(&fname) {
+                let mut bytes = 0u64;
+                if let Ok(mut sub) = tokio::fs::read_dir(entry.path()).await {
+                    while let Ok(Some(f)) = sub.next_entry().await {
+                        bytes = bytes.saturating_add(f.metadata().await.map(|m| m.len()).unwrap_or(0));
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(bytes);
+                orphan_snaps.push(json!({
+                    "name": fname,
+                    "path": entry.path().to_string_lossy(),
+                    "bytes": bytes,
+                }));
+            }
+        }
+    }
+
+    Ok((orphan_vols, orphan_snaps, total_bytes))
+}
+
+async fn list_storage_orphans(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    match scan_storage_orphans(&state).await {
+        Ok((vols, snaps, total_bytes)) => (
+            StatusCode::OK,
+            Json(json!({
+                "orphanVolumes": vols,
+                "orphanMemSnapshots": snaps,
+                "totalOrphanBytes": total_bytes,
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn gc_storage_orphans(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    body: Option<Json<StorageGcRequest>>,
+) -> impl IntoResponse {
+    if let Err(err) = require_admin(&principal) {
+        return (err.0, Json(err.1));
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (vols, snaps, total_bytes) = match scan_storage_orphans(&state).await {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+    let mut removed = Vec::new();
+    if !req.dry_run {
+        for v in &vols {
+            if let Some(p) = v["path"].as_str() {
+                if tokio::fs::remove_file(p).await.is_ok() || tokio::fs::remove_dir_all(p).await.is_ok() {
+                    removed.push(p.to_string());
+                }
+            }
+        }
+        for s in &snaps {
+            if let Some(p) = s["path"].as_str() {
+                if tokio::fs::remove_dir_all(p).await.is_ok() {
+                    removed.push(p.to_string());
+                }
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "dryRun": req.dry_run,
+            "orphanVolumes": vols,
+            "orphanMemSnapshots": snaps,
+            "totalOrphanBytes": total_bytes,
+            "removed": removed,
+        })),
+    )
+}
+
 async fn stats(State(state): State<AppState>) -> Json<Value> {
     let vms = state.store.list_vms().await.unwrap_or_default();
     let running = vms.iter().filter(|v| v.state == VmState::Running).count();
+    let running_mem_mib: u64 = vms
+        .iter()
+        .filter(|v| v.state == VmState::Running)
+        .map(|v| u64::from(v.mem_mib))
+        .sum();
     let paused = vms.iter().filter(|v| v.state == VmState::Paused).count();
     let stopped = vms.iter().filter(|v| v.state == VmState::Stopped).count();
+    let has_rt = state.runtime.is_some();
     let (active_microvms, tap_avail, tap_cap, mem_snap_bytes, pinned_ssh_vm) = match state.runtime {
         Some(ref rt) => (
             rt.active_count().await,
@@ -598,7 +846,10 @@ async fn stats(State(state): State<AppState>) -> Json<Value> {
         "max_concurrent_builds": state.policy.max_concurrent_builds,
         "auto_resume": true,
         "auto_resume_from_stopped": true,
-        "api_version": "2.5",
+        "api_version": "2.6",
+        "running_mem_mib": running_mem_mib,
+        "max_running_mem_mib": configured_max_running_mem_mib(has_rt),
+        "max_running_vms": configured_max_running_vms(has_rt),
         "pinned_ssh_vm": pinned_ssh_vm,
     }))
 }
@@ -1057,7 +1308,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
-        "api_version": "2.5",
+        "api_version": "2.6",
         "runtime_mode": if state.runtime.is_some() { "firecracker" } else { "mock" },
         "active_microvms": active_vms,
         "storage_backend": format!("{:?}", state.storage.kind()),
@@ -1339,6 +1590,7 @@ async fn list_vms(
     let filter_owner = q.owner.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let filter_label = q.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let now = Utc::now();
+    let leases = state.store.active_lease_expiries(now).await.unwrap_or_default();
     let items: Vec<Value> = vms
         .into_iter()
         .filter(|vm| principal.vm_allowed(vm))
@@ -1356,6 +1608,7 @@ async fn list_vms(
         })
         .map(|vm| {
             let cooldown = state.policy.remaining_cooldown_secs(vm.last_started_at, now);
+            let lease_expires_at = leases.get(&vm.id).map(|dt| dt.to_rfc3339());
             json!({
                 "vmId": vm.id,
                 "id": vm.id,
@@ -1364,6 +1617,7 @@ async fn list_vms(
                 "state": vm.state.as_str(),
                 "owner": vm.owner,
                 "labels": vm.labels,
+                "lease_expires_at": lease_expires_at,
                 "vm": vm,
                 "remaining_cooldown_secs": cooldown,
             })
@@ -1413,6 +1667,9 @@ async fn provision_vm_record(
             Ok(None) => {}
         }
     }
+
+    // Enforce host memory / VM count admission control (auto-evicts stale idle VMs first).
+    ensure_memory_capacity(state, u64::from(req.mem_mib), 1, None).await?;
 
     let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
     let name = req.name.clone().unwrap_or_else(|| vm_id.clone());
@@ -1691,6 +1948,7 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "source vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    ensure_memory_capacity(state, u64::from(src.mem_mib) * (count as u64), count, None).await?;
     let src_snap = if let Some(ref vol_path) = src.volume_path {
         let vol = VolumeHandle {
             id: src.id.clone(),
@@ -1720,7 +1978,7 @@ async fn fork_vm_impl(state: &AppState, id: &str, count: usize) -> Result<(Statu
     let mut created = Vec::new();
     let now = Utc::now();
     for _ in 0..count {
-        let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let vm_id = format!("vm-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let child_vol = if let Some(ref sh) = src_snap {
             Some(
                 state
@@ -1914,6 +2172,7 @@ async fn resume_vm_impl(state: &AppState, id: &str) -> Result<(StatusCode, Value
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "vm not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    ensure_memory_capacity(state, u64::from(vm.mem_mib), 1, Some(&vm.id)).await?;
     let mut mode = "cold_boot";
     let mut clock_synced = false;
     if let Some(ref rt) = state.runtime {
@@ -2058,7 +2317,7 @@ async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(
         emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id, "mode": "memory_snapshot_restore" }));
         return Ok(());
     }
-    if vm.state == VmState::Stopped && vm.volume_path.is_some() {
+    if (vm.state == VmState::Stopped || vm.state == VmState::Running) && vm.volume_path.is_some() {
         resume_vm_impl(state, &vm.id).await?;
         emit_event(state, "vm_auto_resumed", json!({ "vm_id": vm.id, "mode": "cold_boot" }));
         return Ok(());
@@ -4438,6 +4697,49 @@ mod tests {
         let (code, nc) = raw_http(&base, "GET", &format!("/v1/vms/{vm_a}/netcheck"), &auth, "").await;
         assert_eq!(code, 200);
         assert_eq!(serde_json::from_str::<Value>(&nc).unwrap()["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v26_stats_leases_and_storage_orphans_gc() {
+        let (base, dir) = spawn_test_server().await;
+        let auth = [("Authorization", "Bearer test-secret"), ("Content-Type", "application/json")];
+
+        let (code, st) = raw_http(&base, "GET", "/v1/stats", &[], "").await;
+        assert_eq!(code, 200);
+        let st_v: Value = serde_json::from_str(&st).unwrap();
+        assert_eq!(st_v["api_version"], "2.6");
+        assert!(st_v["max_running_mem_mib"].as_u64().unwrap() >= 256);
+        assert!(st_v["max_running_vms"].as_u64().unwrap() >= 1);
+
+        let (code, out1) = raw_http(&base, "POST", "/v1/vms", &auth, r#"{"project_id":"demo","name":"lease-vm","mem_mib":512}"#).await;
+        assert_eq!(code, 202);
+        let vm1 = serde_json::from_str::<Value>(&out1).unwrap()["vmId"].as_str().unwrap().to_string();
+
+        // Lease expires_at shows up on /v1/vms
+        let (code, _) = raw_http(&base, "PUT", &format!("/v1/vms/{vm1}/activity-leases/t1"), &auth, r#"{"ttl_seconds":600}"#).await;
+        assert_eq!(code, 200);
+        let (code, lv) = raw_http(&base, "GET", "/v1/vms", &auth, "").await;
+        assert_eq!(code, 200);
+        let arr = serde_json::from_str::<Value>(&lv).unwrap()["vms"].as_array().unwrap().clone();
+        assert!(arr[0]["lease_expires_at"].as_str().is_some());
+
+        // Admin orphan endpoints require master token
+        let (code, tk_out) = raw_http(&base, "POST", "/v1/tokens", &auth, r#"{"label":"non-admin"}"#).await;
+        assert_eq!(code, 201);
+        let raw_tok = serde_json::from_str::<Value>(&tk_out).unwrap()["token"].as_str().unwrap().to_string();
+        let scoped_hdr = format!("Bearer {raw_tok}");
+        let (code, _) = raw_http(&base, "GET", "/v1/admin/storage/orphans", &[("Authorization", scoped_hdr.as_str())], "").await;
+        assert_eq!(code, 403);
+
+        // Master token can inspect and dry-run GC
+        let (code, orph) = raw_http(&base, "GET", "/v1/admin/storage/orphans", &auth, "").await;
+        assert_eq!(code, 200);
+        assert!(serde_json::from_str::<Value>(&orph).unwrap()["orphanVolumes"].is_array());
+        let (code, gc) = raw_http(&base, "POST", "/v1/admin/storage/gc", &auth, r#"{"dry_run":true}"#).await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&gc).unwrap()["dryRun"], true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

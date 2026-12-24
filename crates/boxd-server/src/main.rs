@@ -95,6 +95,43 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let store = BoxdStore::connect(&db_url).await?;
+
+    // Startup state reconciliation (v2.6): if boxd-server restarted (e.g. after OOM/crash),
+    // any DB row still marked `running` has no live Firecracker process inside this runtime;
+    // mark it `stopped` (disk preserved) so agents don't hit stale "running / vsock unreachable" VMs.
+    if let Some(ref rt) = runtime {
+        if let Ok(vms) = store.list_vms().await {
+            let mut reconciled_running = 0usize;
+            let mut reconciled_paused = 0usize;
+            for vm in vms {
+                match vm.state {
+                    boxd_domain::vm::VmState::Running => {
+                        if rt.client_for(&vm.id).await.is_none() {
+                            let _ = store
+                                .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
+                                .await;
+                            tracing::warn!(vm_id = %vm.id, "reconciled orphaned running VM -> stopped (disk preserved)");
+                            reconciled_running += 1;
+                        }
+                    }
+                    boxd_domain::vm::VmState::Paused => {
+                        if !rt.mem_snapshot_exists(&vm.id).await {
+                            let _ = store
+                                .update_vm_state(&vm.id, boxd_domain::vm::VmState::Stopped, false)
+                                .await;
+                            tracing::warn!(vm_id = %vm.id, "reconciled paused VM missing mem snapshot -> stopped (disk preserved)");
+                            reconciled_paused += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if reconciled_running > 0 || reconciled_paused > 0 {
+                tracing::info!(reconciled_running, reconciled_paused, "startup VM state reconciliation complete");
+            }
+        }
+    }
+
     let policy = SchedulerPolicy::default();
     let build_sem = BuildSemaphore::new(policy.max_concurrent_builds);
     let (events, _) = broadcast::channel(256);

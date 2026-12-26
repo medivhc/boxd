@@ -8,6 +8,11 @@
 
 ## 0. 先判断你处于哪种状态（不要盲目重装/重新入网）
 
+> Linux 新设备可一条命令入网：`curl -fsSL https://bewith.link/agent.sh | bash`
+> （脚本正本在 boxd 仓 `scripts/agent-join.sh`，下载带加速轮试+SHA256 校验、自动起 daemon、
+> 打印长加入码并等待批准；已入网会直接报告状态。介意 `curl | bash` 就先下载脚本审阅再跑，
+> 或按下面手动流程走。）
+
 ```bash
 command -v nexus && nexus --version     # 有没有装、什么版本
 nexus ls                                # 能列出名册 = 已入网且 daemon 在跑

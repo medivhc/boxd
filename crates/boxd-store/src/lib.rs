@@ -1017,7 +1017,8 @@ impl BoxdStore {
         sqlx::query(
             r#"
             UPDATE exec_tasks
-            SET status = ?1, exit_code = ?2, stdout = ?3, stderr = ?4,
+            SET status = CASE WHEN status = 'cancelled' THEN status ELSE ?1 END,
+                exit_code = ?2, stdout = ?3, stderr = ?4,
                 stdout_total_bytes = ?5, stderr_total_bytes = ?6,
                 stdout_truncated = ?7, stderr_truncated = ?8,
                 duration_ms = ?9, updated_at = ?10
@@ -1037,6 +1038,15 @@ impl BoxdStore {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Cancellation must not write an earlier snapshot of the task's logs.
+    pub async fn mark_exec_task_cancelled(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE exec_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2")
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&self.pool).await?;
         Ok(())
     }
 
@@ -2482,6 +2492,54 @@ fn row_to_vm(r: sqlx::sqlite::SqliteRow) -> VmRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_preserves_terminal_logs_and_truncation_in_both_orders() {
+        let store = BoxdStore::connect("sqlite::memory:").await.unwrap();
+        let stdout = format!("{}€", "x".repeat(MAX_EXEC_LOG_BYTES - 1));
+        let stderr = "terminal marker";
+        for (id, cancel_first) in [("task-before", true), ("task-after", false)] {
+            let task = ExecTaskRecord {
+                id: id.into(),
+                vm_id: "vm-test".into(),
+                exec_id: format!("exec-{id}"),
+                command: "fixture".into(),
+                is_build: false,
+                status: "running".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_total_bytes: 0,
+                stderr_total_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: None,
+                timing: None,
+                sccache: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            store.insert_exec_task(&task).await.unwrap();
+            if cancel_first {
+                store.mark_exec_task_cancelled(id).await.unwrap();
+            }
+            store.update_exec_task(id, "timed_out", Some(124), &stdout, stderr, Some(8000))
+                .await.unwrap();
+            if !cancel_first {
+                store.mark_exec_task_cancelled(id).await.unwrap();
+            }
+            let saved = store.get_exec_task(id).await.unwrap().unwrap();
+            assert_eq!(saved.status, "cancelled");
+            assert_eq!(saved.exit_code, Some(124));
+            assert_eq!(saved.duration_ms, Some(8000));
+            assert_eq!(saved.stdout.len(), MAX_EXEC_LOG_BYTES - 1);
+            assert_eq!(saved.stdout_total_bytes, stdout.len() as i64);
+            assert!(saved.stdout_truncated);
+            assert_eq!(saved.stderr, stderr);
+            assert_eq!(saved.stderr_total_bytes, stderr.len() as i64);
+            assert!(!saved.stderr_truncated);
+        }
+    }
 
     #[tokio::test]
     async fn retains_max_200_exec_logs_and_checks_idempotency() {

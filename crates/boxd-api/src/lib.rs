@@ -1327,8 +1327,10 @@ async fn write_bytes_into_vm(
     if init_res["exitCode"].as_i64().unwrap_or(-1) != 0 {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, init_res));
     }
-    // Stream binary payload in 64 KiB raw chunks (128 KiB hex) over vsock exec — zero SSH dependency.
-    for chunk in bytes.chunks(64 * 1024) {
+    // The 4 KiB-page Linux single-argument limit is 131072 bytes including NUL.
+    // 64 KiB raw -> 131072 hex chars before command overhead, yielding E2BIG.
+    // 32 KiB raw leaves ample headroom. Existing direct overwrite is non-atomic.
+    for chunk in bytes.chunks(32 * 1024) {
         let h = hex::encode(chunk);
         let append_cmd = format!(
             "python3 -c \"import sys; open('{esc_path}','ab').write(bytes.fromhex('{h}'))\""
@@ -3172,6 +3174,25 @@ async fn ensure_vm_running_for_exec(state: &AppState, vm: &VmRecord) -> Result<(
     ))
 }
 
+// Recovery only for an acknowledged killed async command. The existing shell
+// wrapper still performs normal-success output copy and cleanup.
+async fn terminal_spool(
+    rt: &FirecrackerManager, vm_id: &str, task_id: &str, mode: &str, identities: Option<&Value>,
+) -> Option<Value> {
+    fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+    let mut cmd = format!("python3 -c {} {} {}", quote(include_str!("terminal_spool.py")), quote(mode), quote(task_id));
+    if let Some(ids) = identities {
+        cmd.push(' ');
+        cmd.push_str(&quote(&ids.to_string()));
+    }
+    let response = tokio::time::timeout(Duration::from_secs(8), rt.exec_with_options(vm_id, &GuestExecRequest {
+        cmd, workdir: None, exec_id: None, timeout_secs: Some(5), detach: false,
+    })).await.ok()?.ok()?;
+    if response.exit_code != 0 || response.timed_out { return None; }
+    if mode == "clean" { return Some(Value::Null); }
+    serde_json::from_str(&response.stdout).ok()
+}
+
 async fn exec_vm_impl(state: &AppState, id: &str, cmd: &str, is_build: bool) -> Result<(StatusCode, Value), (StatusCode, Value)> {
     exec_vm_with_options_idem(state, id, cmd, is_build, false, None, false, false, None).await
 }
@@ -3323,7 +3344,7 @@ async fn exec_vm_with_options_idem(
             emit_event(&bg_state, "task_running", json!({ "task_id": bg_task_id, "vm_id": bg_vm_id, "queue_wait_ms": queue_wait_ms }));
 
             let run_start = std::time::Instant::now();
-            let (status, exit_code, stdout, stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
+            let (status, exit_code, mut stdout, mut stderr, duration_ms) = if let Some(ref rt) = bg_state.runtime {
                 // POSIX tee to /tmp/boxd-logs/<task_id>.{out,err} so GET /v1/tasks/:id/log?offset= works live while running.
                 let wrapped = format!(
                     "_bd=/tmp/boxd-logs; mkdir -p \"$_bd\"; _bo=\"$_bd/{bg_task_id}.out\"; _be=\"$_bd/{bg_task_id}.err\"; : >\"$_bo\"; : >\"$_be\"; ( [ -f /data/.boxd-sccache.env ] && . /data/.boxd-sccache.env; {bg_cmd} ) >\"$_bo\" 2>\"$_be\"; _brc=$?; head -c 524288 \"$_bo\"; head -c 524288 \"$_be\" >&2; rm -f \"$_bo\" \"$_be\"; exit $_brc"
@@ -3357,6 +3378,32 @@ async fn exec_vm_with_options_idem(
                     Some(1),
                 )
             };
+            // A transport error has no duration; the command might still be
+            // running. Recover only acknowledged timeout or cancelled/signal exit.
+            let cancelled_signal = exit_code == Some(-1)
+                && matches!(bg_state.store.get_exec_task(&bg_task_id).await, Ok(Some(t)) if t.status == "cancelled");
+            let mut captured_identities = None;
+            if !detach && duration_ms.is_some()
+                && (status == "timed_out" || cancelled_signal) {
+                if let Some(ref rt) = bg_state.runtime {
+                    if let Some(captured) = terminal_spool(rt, &bg_vm_id, &bg_task_id, "capture", None).await {
+                        let out = captured["stdout"].as_str();
+                        let err = captured["stderr"].as_str();
+                        // Preserve the guest timeout diagnostic and any partial capture.
+                        if let Some(o) = out { stdout.insert_str(0, o); }
+                        if let Some(e) = err { stderr.insert_str(0, e); }
+                        if out.is_some() && err.is_some() {
+                            captured_identities = Some(json!({
+                                "stdout_identity": captured["stdout_identity"],
+                                "stderr_identity": captured["stderr_identity"],
+                            }));
+                        }
+                    }
+                    if captured_identities.is_none() {
+                        stderr.push_str("\n[boxd] terminal spool capture incomplete; retained for recovery");
+                    }
+                }
+            }
             let exec_ms = duration_ms.unwrap_or(run_start.elapsed().as_millis() as i64).max(0) as u64;
             if is_build {
                 bg_state.build_sem.record_build_duration_ms(exec_ms);
@@ -3373,10 +3420,15 @@ async fn exec_vm_with_options_idem(
                 _ => status,
             };
             let timing_val = json!({ "queueWaitMs": queue_wait_ms, "execMs": exec_ms });
-            let _ = bg_state
+            let persisted = bg_state
                 .store
                 .update_exec_task(&bg_task_id, final_status, exit_code, &stdout, &stderr, duration_ms)
-                .await;
+                .await.is_ok();
+            if persisted {
+                if let (Some(rt), Some(ids)) = (bg_state.runtime.as_ref(), captured_identities.as_ref()) {
+                    let _ = terminal_spool(rt, &bg_vm_id, &bg_task_id, "clean", Some(ids)).await;
+                }
+            }
             if is_build {
                 let _ = bg_state
                     .store
@@ -3752,14 +3804,13 @@ async fn cancel_task_impl(state: &AppState, task_id: &str) -> Result<(StatusCode
         Ok(None) => return Err((StatusCode::NOT_FOUND, json!({ "error": "task not found" }))),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
+    // Keep the cancellation marker visible before killing the child; updating
+    // only status avoids overwriting concurrently collected terminal stdout/stderr.
+    let _ = state.store.mark_exec_task_cancelled(&task.id).await;
     let mut signalled = false;
     if let Some(ref rt) = state.runtime {
         signalled = rt.cancel_exec(&task.vm_id, &task.exec_id).await.unwrap_or(false);
     }
-    let _ = state
-        .store
-        .update_exec_task(&task.id, "cancelled", task.exit_code, &task.stdout, &task.stderr, task.duration_ms)
-        .await;
     emit_event(state, "task_cancelled", json!({ "task_id": task.id, "vm_id": task.vm_id, "signalled": signalled }));
     Ok((
         StatusCode::OK,
@@ -6050,13 +6101,24 @@ mod tests {
         // Dynamic repo@ref template warmup (mock) + list
         let (code, tw) = raw_http(&base, "POST", "/v1/templates/warmup", &b1_hdr, r#"{"repo":"https://github.com/medivhc/nexus-next","ref":"main"}"#).await;
         assert_eq!(code, 202);
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let (code, tl) = raw_http(&base, "GET", "/v1/templates", &b1_hdr, "").await;
-        assert_eq!(code, 200);
-        let t_arr = serde_json::from_str::<Value>(&tl).unwrap()["templates"].as_array().unwrap().clone();
-        assert_eq!(t_arr.len(), 1);
-        assert_eq!(t_arr[0]["status"], "ready");
-        assert!(tw.contains("templateId"));
+        let submitted: Value = serde_json::from_str(&tw).unwrap();
+        let template_id = submitted["templateId"].as_str().expect("warmup returned a template id");
+        // Warmup is asynchronous; do not assume it finishes within a fixed sleep.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (code, tl) = raw_http(&base, "GET", "/v1/templates", &b1_hdr, "").await;
+                assert_eq!(code, 200);
+                let templates: Value = serde_json::from_str(&tl).unwrap();
+                let t_arr = templates["templates"].as_array().unwrap();
+                assert_eq!(t_arr.len(), 1);
+                assert_eq!(t_arr[0]["id"], template_id);
+                match t_arr[0]["status"].as_str() {
+                    Some("ready") => break,
+                    Some("building") => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    status => panic!("unexpected template warmup state {status:?}: {}", t_arr[0]),
+                }
+            }
+        }).await.expect("template warmup did not reach ready within 5 seconds");
 
         // MCP exposes 26 tools including sandbox_events and P2 cost/cache tools
         let (code, mc) = raw_http(&base, "POST", "/mcp", &b1_hdr, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).await;

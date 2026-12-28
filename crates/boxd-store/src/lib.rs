@@ -1017,7 +1017,8 @@ impl BoxdStore {
         sqlx::query(
             r#"
             UPDATE exec_tasks
-            SET status = ?1, exit_code = ?2, stdout = ?3, stderr = ?4,
+            SET status = CASE WHEN status = 'cancelled' THEN status ELSE ?1 END,
+                exit_code = ?2, stdout = ?3, stderr = ?4,
                 stdout_total_bytes = ?5, stderr_total_bytes = ?6,
                 stdout_truncated = ?7, stderr_truncated = ?8,
                 duration_ms = ?9, updated_at = ?10
@@ -1037,6 +1038,15 @@ impl BoxdStore {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Cancellation must not write an earlier snapshot of the task's logs.
+    pub async fn mark_exec_task_cancelled(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE exec_tasks SET status = 'cancelled', updated_at = ?1 WHERE id = ?2")
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&self.pool).await?;
         Ok(())
     }
 

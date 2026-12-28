@@ -1,0 +1,131 @@
+name: Boxd PR validation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Only owner-controlled branches; no credentials or production access.
+    if: github.repository == 'medivhc/boxd' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check exact source and runner ABI
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(uname -m)" = x86_64
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
+          rustc -Vv
+          cargo -V
+      - name: Rust regression
+        run: cargo test --workspace --locked
+      - name: Python regression
+        run: python3 -m unittest discover -s tests -p 'test_boxd_emergency_spool.py' -v
+      - name: Build and verify release server
+        run: |
+          cargo build --release --locked -p boxd-server
+          readelf -h target/release/boxd-server
+          readelf -h target/release/boxd-server | grep -E 'Machine:.*Advanced Micro Devices X86-64'
+          test -x target/release/boxd-server
+          mkdir -p build-evidence
+          {
+            printf 'commit=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+            rustc -Vv
+            cargo -V
+            getconf GNU_LIBC_VERSION
+            sha256sum Cargo.lock target/release/boxd-server
+            readelf -h target/release/boxd-server
+            readelf -V target/release/boxd-server
+          } > build-evidence/manifest.txt
+          gzip -n -9 -c target/release/boxd-server > build-evidence/boxd-server.gz
+          (
+            cd build-evidence
+            sha256sum boxd-server.gz > compressed.sha256
+            split -b 10M -d -a 3 boxd-server.gz part-
+            test -s part-000
+            test "$(find . -maxdepth 1 -type f -name 'part-*' | wc -l)" -le 8
+            sha256sum part-* > parts.sha256
+            rm boxd-server.gz
+          )
+      - name: Upload exact build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-manifest
+          path: |
+            build-evidence/manifest.txt
+            build-evidence/compressed.sha256
+            build-evidence/parts.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload binary part 000
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-000
+          path: build-evidence/part-000
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 001
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-001
+          path: build-evidence/part-001
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 002
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-002
+          path: build-evidence/part-002
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 003
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-003
+          path: build-evidence/part-003
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 004
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-004
+          path: build-evidence/part-004
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 005
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-005
+          path: build-evidence/part-005
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 006
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-006
+          path: build-evidence/part-006
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+      - name: Upload binary part 007
+        uses: actions/upload-artifact@v4
+        with:
+          name: boxd-server-part-007
+          path: build-evidence/part-007
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7

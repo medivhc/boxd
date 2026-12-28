@@ -6101,13 +6101,24 @@ mod tests {
         // Dynamic repo@ref template warmup (mock) + list
         let (code, tw) = raw_http(&base, "POST", "/v1/templates/warmup", &b1_hdr, r#"{"repo":"https://github.com/medivhc/nexus-next","ref":"main"}"#).await;
         assert_eq!(code, 202);
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let (code, tl) = raw_http(&base, "GET", "/v1/templates", &b1_hdr, "").await;
-        assert_eq!(code, 200);
-        let t_arr = serde_json::from_str::<Value>(&tl).unwrap()["templates"].as_array().unwrap().clone();
-        assert_eq!(t_arr.len(), 1);
-        assert_eq!(t_arr[0]["status"], "ready");
-        assert!(tw.contains("templateId"));
+        let submitted: Value = serde_json::from_str(&tw).unwrap();
+        let template_id = submitted["templateId"].as_str().expect("warmup returned a template id");
+        // Warmup is asynchronous; do not assume it finishes within a fixed sleep.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (code, tl) = raw_http(&base, "GET", "/v1/templates", &b1_hdr, "").await;
+                assert_eq!(code, 200);
+                let templates: Value = serde_json::from_str(&tl).unwrap();
+                let t_arr = templates["templates"].as_array().unwrap();
+                assert_eq!(t_arr.len(), 1);
+                assert_eq!(t_arr[0]["id"], template_id);
+                match t_arr[0]["status"].as_str() {
+                    Some("ready") => break,
+                    Some("building") => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    status => panic!("unexpected template warmup state {status:?}: {}", t_arr[0]),
+                }
+            }
+        }).await.expect("template warmup did not reach ready within 5 seconds");
 
         // MCP exposes 26 tools including sandbox_events and P2 cost/cache tools
         let (code, mc) = raw_http(&base, "POST", "/mcp", &b1_hdr, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).await;

@@ -147,12 +147,15 @@ impl BoxdStore {
             .connect(database_url)
             .await
             .with_context(|| format!("failed to open sqlite db: {database_url}"))?;
-        // Enable WAL + busy_timeout so concurrent control-plane/stats reads never stall 1-5s
-        // behind snapshot/exec writes (addresses journal slow statements & C1 resets).
+        // Enable WAL + larger busy_timeout/page-cache/mmap so concurrent control-plane/stats reads
+        // and high-frequency exec_logs writes do not stall requests (Issue #5, C1).
         for pragma in [
             "PRAGMA journal_mode = WAL;",
             "PRAGMA synchronous = NORMAL;",
-            "PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 15000;",
+            "PRAGMA cache_size = -65536;",
+            "PRAGMA temp_store = MEMORY;",
+            "PRAGMA mmap_size = 268435456;",
         ] {
             let _ = sqlx::query(pragma).execute(&pool).await;
         }
@@ -927,18 +930,22 @@ impl BoxdStore {
         .execute(&self.pool)
         .await?;
 
-        sqlx::query(
-            r#"
-            DELETE FROM exec_logs
-            WHERE vm_id = ?1 AND id NOT IN (
-                SELECT id FROM exec_logs WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2
-            )
-            "#,
+        // Index-backed cutoff prune (Issue #5): avoids full-table `NOT IN` scans under lock.
+        if let Some(cutoff_row) = sqlx::query(
+            "SELECT id FROM exec_logs WHERE vm_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
         )
         .bind(vm_id)
         .bind(MAX_EXEC_LOGS_PER_VM)
-        .execute(&self.pool)
-        .await?;
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            let cutoff_id: i64 = cutoff_row.get("id");
+            sqlx::query("DELETE FROM exec_logs WHERE vm_id = ?1 AND id <= ?2")
+                .bind(vm_id)
+                .bind(cutoff_id)
+                .execute(&self.pool)
+                .await?;
+        }
 
         // Keep VM activity timestamp fresh on every recorded exec (fixes B1 premature suspend).
         let _ = self.touch_vm_active(vm_id).await;
@@ -1368,18 +1375,22 @@ impl BoxdStore {
         .bind(&now)
         .execute(&self.pool)
         .await?;
-        let _ = sqlx::query(
-            r#"
-            DELETE FROM vm_events
-            WHERE vm_id = ?1 AND id NOT IN (
-                SELECT id FROM vm_events WHERE vm_id = ?1 ORDER BY id DESC LIMIT ?2
-            )
-            "#,
+        // Index-backed cutoff prune (Issue #5): skips DELETE completely when row count <= limit.
+        if let Ok(Some(cutoff_row)) = sqlx::query(
+            "SELECT id FROM vm_events WHERE vm_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
         )
         .bind(vm_id)
         .bind(MAX_VM_EVENTS_PER_VM)
-        .execute(&self.pool)
-        .await;
+        .fetch_optional(&self.pool)
+        .await
+        {
+            let cutoff_id: i64 = cutoff_row.get("id");
+            let _ = sqlx::query("DELETE FROM vm_events WHERE vm_id = ?1 AND id <= ?2")
+                .bind(vm_id)
+                .bind(cutoff_id)
+                .execute(&self.pool)
+                .await;
+        }
         Ok(())
     }
 

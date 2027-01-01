@@ -147,7 +147,34 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/stats", get(stats))
         .route("/ui", get(ui_page))
         .merge(protected)
+        .layer(middleware::from_fn(request_correlation_log))
         .with_state(state)
+}
+
+/// Attaches/echoes `x-request-id` and emits structured correlation logs for slow/failing calls (Issue #5).
+async fn request_correlation_log(req: Request, next: Next) -> Response {
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]));
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let t0 = std::time::Instant::now();
+    let mut resp = next.run(req).await;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let status = resp.status();
+    if let Ok(hv) = req_id.parse() {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    if status.is_server_error() || elapsed_ms >= 2000 {
+        tracing::warn!(%req_id, %method, %path, status = status.as_u16(), elapsed_ms, "slow or failed HTTP request");
+    } else if path.ends_with("/exec") {
+        tracing::info!(%req_id, %method, %path, status = status.as_u16(), elapsed_ms, "exec request completed");
+    }
+    resp
 }
 
 #[derive(Debug, Clone)]
@@ -3124,7 +3151,13 @@ pub async fn ensure_vm_running_by_id(state: &AppState, id_or_name: &str) -> Resu
         return Err((StatusCode::NOT_FOUND, json!({ "error": "vm is deleted" })));
     }
     ensure_vm_running_for_exec(state, &vm).await?;
-    let _ = state.store.touch_vm_active(&vm.id).await;
+    {
+        let s = state.store.clone();
+        let vid = vm.id.clone();
+        tokio::spawn(async move {
+            let _ = s.touch_vm_active(&vid).await;
+        });
+    }
     let guest_ip = match state.runtime {
         Some(ref rt) => rt.guest_ip_for(&vm.id).await,
         None => None,
@@ -3227,7 +3260,13 @@ async fn exec_vm_with_options_idem(
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }))),
     };
     ensure_vm_running_for_exec(state, &vm).await?;
-    let _ = state.store.touch_vm_active(&vm.id).await;
+    {
+        let s = state.store.clone();
+        let vid = vm.id.clone();
+        tokio::spawn(async move {
+            let _ = s.touch_vm_active(&vid).await;
+        });
+    }
 
     let exec_id = format!("ex-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let promote_sync_on_timeout = !is_async && detach_on_timeout && timeout_secs.is_some();
@@ -3556,23 +3595,31 @@ async fn exec_vm_with_options_idem(
     } else {
         None
     };
-    let log_id = state
-        .store
-        .record_exec_log(&vm.id, cmd, exit_code, &stdout, &stderr, duration_ms)
-        .await
-        .unwrap_or(0);
-    emit_event(
-        state,
-        "vm_exec",
-        json!({ "vm_id": vm.id, "log_id": log_id, "exit_code": exit_code, "timed_out": timed_out, "cmd": cmd }),
-    );
+    let vm_id_owned = vm.id.clone();
+    let req_state = state.clone();
+    let bg_cmd = cmd.to_string();
+    let bg_out = stdout.clone();
+    let bg_err = stderr.clone();
+    // Write exec_logs asynchronously so SQLite lock contention never stalls the HTTP response (Issue #5).
+    tokio::spawn(async move {
+        let log_id = req_state
+            .store
+            .record_exec_log(&vm_id_owned, &bg_cmd, exit_code, &bg_out, &bg_err, duration_ms)
+            .await
+            .unwrap_or(0);
+        emit_event(
+            &req_state,
+            "vm_exec",
+            json!({ "vm_id": vm_id_owned, "log_id": log_id, "exit_code": exit_code, "timed_out": timed_out, "cmd": bg_cmd }),
+        );
+    });
     let http_code = if timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::OK };
     Ok((
         http_code,
         json!({
             "vmId": vm.id,
             "execId": exec_id,
-            "logId": log_id,
+            "logId": 0,
             "exitCode": exit_code,
             "stdout": stdout,
             "stderr": stderr,

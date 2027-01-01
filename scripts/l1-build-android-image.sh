@@ -306,6 +306,9 @@ export ANDROID_SDK_ROOT=/opt/android-sdk
 export ANDROID_NDK_HOME=/opt/android-ndk
 export ANDROID_NDK_ROOT=/opt/android-ndk
 export NDK_HOME=/opt/android-ndk
+export ANDROID_USER_HOME="${ANDROID_USER_HOME:-/data/.android}"
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-/data/.gradle}"
+export TMPDIR="${TMPDIR:-/data/tmp}"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android28-clang
@@ -336,7 +339,7 @@ fi
 sudo tee "$MNT/usr/local/bin/boxd-guest-setup" >/dev/null <<'EOF'
 #!/bin/sh
 set -eu
-mkdir -p /data/workspace /data/cargo
+mkdir -p /data/workspace /data/cargo /data/.android /data/.gradle /data/tmp
 
 # Seed Cargo mirror + clang/mold + Android target linkers when absent
 if [ ! -f /data/cargo/config.toml ]; then
